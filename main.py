@@ -1,14 +1,11 @@
-import cmd
 import datetime
+import re
 import os, sys, time, shutil
 import ssl
 import random
 import math
 import serial
-from serial.tools import list_ports
 ssl._create_default_https_context = ssl._create_unverified_context
-import cv2
-from kivy.graphics.texture import Texture
 if getattr(sys, 'frozen', False):
     application_path = os.path.dirname(sys.executable)
     running_mode = 'Frozen/executable'
@@ -35,25 +32,21 @@ from kivy.uix.screenmanager import ScreenManager
 from kivymd.font_definitions import theme_font_styles
 from kivymd.uix.screen import MDScreen
 from kivymd.uix.card import MDCard
-from kivymd.uix.textfield import MDTextField
 from kivy.metrics import dp
 from kivymd.toast import toast
 from kivymd.app import MDApp
 import numpy as np
-import configparser, hashlib, mysql.connector
-from pymodbus.client import ModbusTcpClient
-from kivy.graphics.texture import Texture
+import configparser, mysql.connector
 import serial.tools.list_ports
 import threading
 from kivy.clock import mainthread
-from kivy.uix.spinner import Spinner
 from kivymd.uix.boxlayout import MDBoxLayout
 from kivymd.uix.label import MDLabel
-from kivymd.uix.button import MDRaisedButton
 from kivy.properties import NumericProperty, ListProperty, StringProperty, BooleanProperty
 from kivymd.uix.button import MDFillRoundFlatButton
 import bcrypt
 from fpdf import FPDF
+from fpdf.enums import XPos, YPos
 
 dt_id_user = 0
 dt_user = ""
@@ -112,6 +105,294 @@ TB_DATA_MASTER = "identkendaraan"
 FTP_HOST = "187.117.112.162"
 FTP_USER = "root"
 FTP_PASS = "@SorongNew2026"
+
+# Koneksi serial ke alat (firmware/OpacityMeter)
+SERIAL_BAUDRATE = 115200
+PING_INTERVAL_S = 1.0       # firmware mematikan heater jika tidak ada PING > 5 detik
+TEMP_HEATER_ON = 70.0       # auto warming: heater ON di bawah suhu ini
+TEMP_HEATER_OFF = 90.0      # auto warming: heater OFF di atas suhu ini
+
+# Bit status dari firmware (kolom ke-7 data serial)
+ST_NTC_ERR = 0x01
+ST_TC_ERR = 0x02
+ST_PRES_ERR = 0x04
+ST_OVERTEMP = 0x08
+ST_COMM_LOST = 0x10
+ST_CAL_ERR = 0x20
+ST_HEATER_ON = 0x40
+ST_SOLENOID_ON = 0x80
+ST_ERROR_MESSAGES = [
+    (ST_NTC_ERR, "sensor suhu tabung error, heater dimatikan"),
+    (ST_TC_ERR, "sensor suhu gas error"),
+    (ST_PRES_ERR, "sensor tekanan tidak merespons"),
+    (ST_OVERTEMP, "suhu tabung terlalu tinggi, heater dimatikan"),
+    (ST_CAL_ERR, "kalibrasi tidak valid (ADC terang harus > ADC gelap)"),
+]
+ST_ERROR_MASK = ST_NTC_ERR | ST_TC_ERR | ST_PRES_ERR | ST_OVERTEMP | ST_CAL_ERR
+
+# ---------------- Database ----------------
+mydb = None
+db_lock = threading.Lock()   # satu koneksi MySQL dipakai bergantian oleh thread latar belakang
+
+
+def get_db():
+    """Kembalikan koneksi MySQL yang masih hidup.
+
+    Koneksi yang putus karena lama idle (wait_timeout server) otomatis disambung ulang,
+    sehingga SAVE tidak gagal walaupun operator lama berada di layar uji.
+    autocommit=True supaya setiap SELECT melihat data terbaru (tanpa autocommit, koneksi
+    yang dipakai ulang akan terus membaca snapshot transaksi lama).
+    """
+    global mydb
+    if mydb is not None:
+        try:
+            mydb.ping(reconnect=True, attempts=2, delay=1)
+            return mydb
+        except Exception as e:
+            Logger.warning(f"Database: koneksi lama tidak bisa dipakai, membuat koneksi baru ({e})")
+    mydb = mysql.connector.connect(host=DB_HOST, user=DB_USER, password=DB_PASSWORD,
+                                   database=DB_NAME, use_pure=True, autocommit=True,
+                                   connection_timeout=10)
+    return mydb
+
+
+def run_db_task(work, on_success, on_error=None):
+    """Jalankan work(db) di thread latar belakang supaya UI tidak freeze saat jaringan lambat.
+
+    on_success(hasil) dan on_error(exception) dipanggil kembali di thread UI.
+    """
+    def runner():
+        try:
+            with db_lock:
+                result = work(get_db())
+        except Exception as e:
+            Logger.error(f"Database: {e}")
+            if on_error:
+                Clock.schedule_once(lambda dt, err=e: on_error(err))
+            return
+        Clock.schedule_once(lambda dt: on_success(result))
+    threading.Thread(target=runner, daemon=True).start()
+
+
+def save_config():
+    with open(config_full_path, 'w') as configfile:
+        config.write(configfile)
+
+
+# ---------------- Laporan PDF ----------------
+def _pdf_teks(nilai):
+    """Font bawaan FPDF hanya mendukung latin-1; karakter lain diganti '?' agar tidak error."""
+    return str(nilai).encode('latin-1', 'replace').decode('latin-1')
+
+
+def _pdf_cell(pdf, w, h, teks, size=9.0, style='', align='L', border=1, fill=False, min_size=6.0):
+    """Cell yang mengecilkan huruf otomatis supaya teks tidak terpotong / keluar kotak."""
+    teks = _pdf_teks(teks)
+    ukuran = size
+    pdf.set_font('Helvetica', style, ukuran)
+    while pdf.get_string_width(teks) > w - 2 and ukuran > min_size:
+        ukuran -= 0.25
+        pdf.set_font('Helvetica', style, ukuran)
+    while pdf.get_string_width(teks) > w - 2 and len(teks) > 4:   # masih terlalu panjang: potong rapi
+        teks = teks[:-4] + '...'
+    pdf.cell(w, h, teks, border=border, align=align, fill=fill, new_x=XPos.RIGHT, new_y=YPos.TOP)
+
+
+def _pdf_baris_tabel(pdf, kolom, h_min=7.0, size=9.0):
+    """Satu baris tabel; teks yang terlalu panjang dibungkus ke baris berikutnya (tidak dipotong).
+
+    kolom: list of (lebar, teks, style, fill). Tinggi baris menyesuaikan sel dengan teks terpanjang.
+    """
+    lh = 4.2
+    isi = []
+    for w, teks, style, fill in kolom:
+        teks = _pdf_teks(teks)
+        pdf.set_font('Helvetica', style, size)
+        lines = pdf.multi_cell(w, lh, teks, dry_run=True, output="LINES", padding=(0, 1.2))
+        isi.append((w, teks, style, fill, max(1, len(lines))))
+    h = max(h_min, max(n for *_, n in isi) * lh + 2.6)
+
+    x0, y0 = pdf.get_x(), pdf.get_y()
+    if y0 + h > pdf.h - pdf.b_margin:   # baris tidak muat: pindah halaman
+        pdf.add_page()
+        x0, y0 = pdf.get_x(), pdf.get_y()
+    x = x0
+    for w, teks, style, fill, n in isi:
+        pdf.rect(x, y0, w, h, style='DF' if fill else 'D')
+        pdf.set_font('Helvetica', style, size)
+        pdf.set_xy(x, y0 + (h - n * lh) / 2)
+        pdf.multi_cell(w, lh, teks, border=0, align='L', padding=(0, 1.2),
+                       new_x=XPos.RIGHT, new_y=YPos.TOP)
+        x += w
+    pdf.set_xy(x0, y0 + h)
+
+
+def _format_kg(nilai):
+    try:
+        return f"{float(str(nilai).replace(',', '.')):,.0f} kg".replace(',', '.')
+    except ValueError:
+        return f"{nilai} kg" if str(nilai).strip() else "-"
+
+
+def buat_pdf_hasil_uji(d, pdf_path):
+    """Buat laporan hasil uji opasitas (A4 portrait) dari dict data `d`."""
+    KIRI, LEBAR = 15.0, 180.0
+    lulus = d['hasil'] == "LULUS"
+
+    pdf = FPDF(orientation='P', unit='mm', format='A4')
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.set_margins(KIRI, 12, KIRI)
+    pdf.add_page()
+    pdf.set_draw_color(60, 60, 60)
+    pdf.set_line_width(0.2)
+
+    # ---- KOP: logo kiri & kanan, teks di tengah (lebar dibatasi agar tidak menabrak logo)
+    pdf.image(f"assets/images/{IMG_LOGO_DISHUB}", x=KIRI, y=10, w=22)
+    pdf.image(f"assets/images/{IMG_LOGO_PEMKAB}", x=KIRI + LEBAR - 22, y=10, w=22)
+    x_kop, w_kop = KIRI + 26, LEBAR - 52
+    pdf.set_xy(x_kop, 11)
+    for teks, size, style, h in [(LB_PEMKAB, 12, 'B', 6.5), (LB_DISHUB, 14, 'B', 7.5),
+                                 (LB_UNIT, 11, 'B', 6.0), (LB_UNIT_ADDRESS, 8.5, '', 5.0)]:
+        pdf.set_x(x_kop)
+        _pdf_cell(pdf, w_kop, h, teks, size=size, style=style, align='C', border=0)
+        pdf.ln(h)
+    y = max(pdf.get_y(), 36) + 1.5
+    pdf.set_line_width(0.8)
+    pdf.line(KIRI, y, KIRI + LEBAR, y)
+    pdf.set_line_width(0.2)
+    pdf.line(KIRI, y + 1.2, KIRI + LEBAR, y + 1.2)
+
+    # ---- JUDUL
+    pdf.set_xy(KIRI, y + 5)
+    _pdf_cell(pdf, LEBAR, 7, "LAPORAN HASIL UJI OPASITAS ASAP", size=14, style='B', align='C', border=0)
+    pdf.ln(7)
+    _pdf_cell(pdf, LEBAR, 5, "Kendaraan Bermotor Bermesin Diesel", size=10, align='C', border=0)
+    pdf.ln(9)
+
+    def judul_bagian(teks):
+        pdf.set_fill_color(68, 113, 196)
+        pdf.set_text_color(255, 255, 255)
+        _pdf_cell(pdf, LEBAR, 7, teks, size=10, style='B', fill=True)
+        pdf.set_text_color(0, 0, 0)
+        pdf.ln(7)
+
+    # ---- DATA KENDARAAN (tabel 4 kolom: label | nilai | label | nilai)
+    judul_bagian("  DATA KENDARAAN")
+    w_label, w_nilai, h = 32.0, 58.0, 7.0
+    tanggal = d['waktu'].strftime('%d/%m/%Y %H:%M')
+    baris = [
+        ("No. Antrian", d['no_antrian'], "Tanggal Uji", tanggal),
+        ("No. Registrasi", d['no_pol'], "No. Uji", d['no_uji']),
+        ("Jenis Pengujian", d['jenis_pengujian'], "Jenis Kendaraan", d['jenis_kendaraan']),
+        ("Merk / Tipe", f"{d['merk']} / {d['tipe']}", "Warna", d['warna']),
+        ("JBB", _format_kg(d['jbb']), "Berat Kosong", _format_kg(d['berat_kosong'])),
+        ("Bahan Bakar", d['bahan_bakar'], "Tahun Pembuatan", d['tahun']),
+    ]
+    pdf.set_fill_color(240, 240, 240)
+    for l1, v1, l2, v2 in baris:
+        _pdf_baris_tabel(pdf, [(w_label, l1, 'B', True), (w_nilai, v1, '', False),
+                               (w_label, l2, 'B', True), (w_nilai, v2, '', False)], h_min=h)
+    pdf.ln(5)
+
+    # ---- HASIL PENGUJIAN: kiri = tiap percobaan, kanan = ringkasan
+    judul_bagian("  HASIL PENGUJIAN OPASITAS")
+    pdf.ln(2)
+    y_tabel = pdf.get_y()
+    w_no, w_val = 35.0, 45.0
+    pdf.set_fill_color(240, 240, 240)
+    _pdf_cell(pdf, w_no, h, "Percobaan", style='B', align='C', fill=True)
+    _pdf_cell(pdf, w_val, h, "Opasitas (%)", style='B', align='C', fill=True)
+    pdf.ln(h)
+    for i, val in enumerate(d['list_peak'], start=1):
+        _pdf_cell(pdf, w_no, h, f"Ke-{i}", align='C')
+        _pdf_cell(pdf, w_val, h, f"{val:.1f}", align='C')
+        pdf.ln(h)
+    y_kiri = pdf.get_y()
+
+    x_kanan, w_l, w_v = KIRI + 90, 50.0, 40.0
+    batas = f"{d['batas']:.0f} %" if d['batas'] else "-"
+    ringkasan = [
+        ("Rata-rata Opasitas", f"{d['rata_rata']:.1f} %"),
+        ("Batas Maksimum", batas),
+        ("Koefisien Cahaya (k)", f"{d['k']} m-1"),
+        ("Jumlah Percobaan", str(len(d['list_peak']))),
+    ]
+    pdf.set_xy(x_kanan, y_tabel)
+    for label, nilai in ringkasan:
+        pdf.set_x(x_kanan)
+        _pdf_cell(pdf, w_l, h, f" {label}", style='B', fill=True)
+        _pdf_cell(pdf, w_v, h, nilai, style='B', align='C')
+        pdf.ln(h)
+    pdf.set_y(max(y_kiri, pdf.get_y()) + 6)
+
+    # ---- KOTAK HASIL AKHIR
+    if lulus:
+        pdf.set_fill_color(200, 240, 205)
+        pdf.set_text_color(27, 94, 32)
+    else:
+        pdf.set_fill_color(255, 213, 213)
+        pdf.set_text_color(183, 28, 28)
+    _pdf_cell(pdf, LEBAR, 16, f"HASIL UJI : {d['hasil']}", size=20, style='B', align='C', fill=True)
+    pdf.set_text_color(0, 0, 0)
+    pdf.ln(18)
+    _pdf_cell(pdf, LEBAR, 4.5,
+              "Batas maksimum opasitas mengacu pada Peraturan Menteri LHK No. 8 Tahun 2023, "
+              "berdasarkan JBB dan tahun pembuatan kendaraan.",
+              size=7.5, align='L', border=0)
+    pdf.ln(12)
+
+    # ---- TANDA TANGAN PETUGAS (kanan)
+    x_ttd, w_ttd = KIRI + LEBAR - 70, 70.0
+    pdf.set_x(x_ttd)
+    _pdf_cell(pdf, w_ttd, 5, d['waktu'].strftime('%d/%m/%Y'), size=10, align='C', border=0)
+    pdf.ln(5)
+    pdf.set_x(x_ttd)
+    _pdf_cell(pdf, w_ttd, 5, "Petugas Penguji,", size=10, align='C', border=0)
+    pdf.ln(24)
+    pdf.set_x(x_ttd)
+    _pdf_cell(pdf, w_ttd, 5, d['petugas'] or "-", size=10, style='BU', align='C', border=0)
+    pdf.ln(5)
+    if d.get('id_petugas'):
+        pdf.set_x(x_ttd)
+        _pdf_cell(pdf, w_ttd, 5, f"ID: {d['id_petugas']}", size=8.5, align='C', border=0)
+        pdf.ln(5)
+
+    # ---- FOOTER (matikan auto page break supaya footer tidak terlempar ke halaman 2)
+    pdf.set_auto_page_break(auto=False)
+    pdf.set_y(-14)
+    pdf.set_draw_color(180, 180, 180)
+    pdf.line(KIRI, pdf.get_y(), KIRI + LEBAR, pdf.get_y())
+    pdf.ln(1.5)
+    pdf.set_text_color(120, 120, 120)
+    _pdf_cell(pdf, LEBAR, 4,
+              f"Dicetak oleh VIIMS - {APP_SUBTITLE} pada {d['waktu'].strftime('%d/%m/%Y %H:%M:%S')}",
+              size=7.5, align='C', border=0)
+    pdf.set_text_color(0, 0, 0)
+
+    pdf.output(pdf_path)
+
+
+# ---------------- Ambang batas opasitas ----------------
+# Batas lulus opasitas (%) berdasarkan JBB dan tahun pembuatan kendaraan.
+BATAS_JBB_RINGAN_KG = 3500
+
+def parse_angka(teks):
+    """'3500', '3500.00', '3.500 kg' -> 3500. Raise ValueError jika tidak ada angka."""
+    teks = str(teks).strip()
+    if re.fullmatch(r'\d{1,3}(\.\d{3})+', teks):   # titik ribuan: '12.000' -> 12000
+        teks = teks.replace('.', '')
+    try:
+        return int(float(teks))
+    except ValueError:
+        digit = "".join(ch for ch in teks.split(',')[0] if ch.isdigit())
+        if not digit:
+            raise
+        return int(digit)
+
+def batas_opasitas(jbb, tahun):
+    if jbb <= BATAS_JBB_RINGAN_KG:
+        return 65.0 if tahun < 2010 else 40.0 if tahun <= 2021 else 30.0
+    return 65.0 if tahun < 2010 else 40.0 if tahun <= 2021 else 35.0
 
 class ScreenHome(MDScreen):
     def __init__(self, **kwargs):
@@ -234,57 +515,52 @@ class ScreenLogin(MDScreen):
 # ... di dalam class ScreenLogin ...
 
     def exec_login(self):
-        # Gunakan global agar ID dan Nama bisa dipakai di layar lain (Saving data)
-        global mydb, dt_id_user, dt_user, dt_foto_user
-        
-        screen_main = self.screen_manager.get_screen('screen_main')
-        TB_WEB_USER = "web_users" 
+        if getattr(self, '_login_busy', False):
+            return
+        input_email = self.ids.tx_username.text.strip()
+        input_password = self.ids.tx_password.text
+        if not input_email or not input_password:
+            toast("Isi email dan password terlebih dahulu")
+            return
+        TB_WEB_USER = "web_users"
 
-        try:
-            screen_main.exec_reload_database()
-            input_email = self.ids.tx_username.text
-            input_password = self.ids.tx_password.text        
-            
-            mycursor = mydb.cursor()
-            
-            # 1. Ambil ID Sumber, Name, dan Password (untuk diverifikasi bcrypt)
-            # Pastikan kolom 'tipe_user' namanya sudah sesuai dengan di DB
-            query = f"SELECT id_sumber, name, email, password FROM {TB_WEB_USER} WHERE email = %s AND tipe_user = '2'"
+        def work(db):
+            cursor = db.cursor()
+            try:
+                # Hanya user dengan tipe_user = '2' yang boleh masuk aplikasi ini
+                cursor.execute(
+                    f"SELECT id_sumber, name, email, password FROM {TB_WEB_USER} WHERE email = %s AND tipe_user = '2'",
+                    (input_email,))
+                row = cursor.fetchone()
+            finally:
+                cursor.close()
+            if not row:
+                return None
+            # bcrypt sengaja lambat, jadi ikut dijalankan di thread latar belakang
+            if bcrypt.checkpw(input_password.encode('utf-8'), row[3].encode('utf-8')):
+                return (row[0], row[1])
+            return None
 
-            mycursor.execute(query, (input_email,))
-            myresult = mycursor.fetchone()
-
-            if myresult:
-                db_id = myresult[0]
-                db_name = myresult[1]
-                db_hashed_password = myresult[3]
-
-                # 2. Verifikasi Password
-                import bcrypt # Sebaiknya pindahkan ke baris paling atas file script Anda
-                if bcrypt.checkpw(input_password.encode('utf-8'), db_hashed_password.encode('utf-8')):
-                    
-                    # SIMPAN KE VARIABEL GLOBAL
-                    dt_id_user = db_id    # Ini yang nanti masuk ke 'emission_user'
-                    dt_user = db_name      # Ini yang tampil di Dashboard "Login Sebagai: ..."
-                    dt_foto_user = ""      # Kosong karena kolom 'image' tidak ada
-                    
-                    toast(f"Berhasil Masuk, Selamat Datang {dt_user}")
-                    
-                    # Reset input field
-                    self.ids.tx_username.text = ""
-                    self.ids.tx_password.text = "" 
-                    
-                    # Pindah Layar
-                    self.screen_manager.current = 'screen_main'
-                else:
-                    toast("maaf username dan password tidak sesuai")
-            else:
-                # Email tidak ditemukan atau tipe_user bukan '2'
+        def done(result):
+            global dt_id_user, dt_user, dt_foto_user
+            self._login_busy = False
+            if result is None:
                 toast("maaf username dan password tidak sesuai")
+                return
+            dt_id_user, dt_user = result   # id_sumber disimpan sebagai 'emission_user' saat SAVE
+            dt_foto_user = ""              # kolom 'image' tidak ada di web_users
+            toast(f"Berhasil Masuk, Selamat Datang {dt_user}")
+            self.ids.tx_username.text = ""
+            self.ids.tx_password.text = ""
+            self.screen_manager.current = 'screen_main'
 
-        except Exception as e:
-            Logger.error(f"Login Error: {e}")
+        def failed(e):
+            self._login_busy = False
             toast("Gagal terhubung ke database")
+
+        self._login_busy = True
+        toast("Memeriksa login...")
+        run_db_task(work, done, failed)
 
     def exec_navigate_home(self):
         try:
@@ -324,12 +600,13 @@ class ScreenMain(MDScreen):
         super(ScreenMain, self).__init__(**kwargs)
         global dt_user, dt_foto_user, dt_no_antri, dt_no_pol, dt_no_uji, dt_sts_uji, dt_nama
         global dt_merk, dt_type, dt_jns_kend, dt_jbb, dt_brt_ksg, dt_bhn_bkr, dt_warna, dt_chasis, dt_no_mesin
-        global dt_id_user
+        global dt_id_user, dt_tgl_daftar
         global dt_dash_pendaftaran, dt_dash_belum_uji, dt_dash_sudah_uji
 
         dt_user = dt_foto_user = dt_no_antri = dt_no_pol = dt_no_uji = dt_sts_uji = dt_nama = ""
         dt_merk = dt_type = dt_jns_kend = dt_jbb = dt_brt_ksg = dt_bhn_bkr = dt_warna = dt_chasis = dt_no_mesin = ""
         dt_id_user = 0
+        dt_tgl_daftar = ""
         dt_dash_pendaftaran = dt_dash_belum_uji = dt_dash_sudah_uji = 0
         
         Clock.schedule_once(self.delayed_init, 1)
@@ -347,7 +624,6 @@ class ScreenMain(MDScreen):
         Clock.schedule_interval(self.regular_update_display, 1)
 
     def on_enter(self):
-        self.exec_reload_database()
         self.exec_reload_table()
 
     def regular_update_display(self, dt):
@@ -355,17 +631,33 @@ class ScreenMain(MDScreen):
             current_time = str(time.strftime("%H:%M:%S", time.localtime()))
             current_date = str(time.strftime("%d/%m/%Y", time.localtime()))
             
-            # Sesuaikan dengan nama screen di Smoke App Anda
-            screens_to_update = ['screen_home', 'screen_login', 'screen_smoke_test', 'screen_Calibration']
-            for screen_name in screens_to_update:
+            # Header semua layar: jam, tanggal, operator, dan status koneksi alat.
+            # Sebelumnya operator & status alat tidak pernah diperbarui di layar lain,
+            # sehingga selalu tampil "Nama Operator" dan "Status : Disconnected".
+            app = MDApp.get_running_app()
+            if app.running and app.ser:
+                comm_text, comm_color = f"Alat: {app.ser.port}", "#2CA02C"
+            else:
+                comm_text, comm_color = "Alat: Tidak Terhubung", "#FF2A2A"
+            operator_text = f"Operator: {dt_user}" if dt_user else "Belum Login"
+
+            for screen_name in ['screen_home', 'screen_login', 'screen_smoke_test', 'screen_Calibration']:
                 try:
-                    screen = self.screen_manager.get_screen(screen_name)
-                    screen.ids.lb_time.text = current_time
-                    screen.ids.lb_date.text = current_date
-                except: pass
+                    ids = self.screen_manager.get_screen(screen_name).ids
+                except Exception:
+                    continue
+                if 'lb_time' in ids: ids.lb_time.text = current_time
+                if 'lb_date' in ids: ids.lb_date.text = current_date
+                if 'lb_operator' in ids: ids.lb_operator.text = operator_text
+                if 'lb_comm' in ids:
+                    ids.lb_comm.text = comm_text
+                    ids.lb_comm.text_color = comm_color
 
             self.ids.lb_time.text = current_time
             self.ids.lb_date.text = current_date
+            if 'lb_comm' in self.ids:
+                self.ids.lb_comm.text = comm_text
+                self.ids.lb_comm.text_color = comm_color
             self.ids.lb_dash_pendaftaran.text = str(dt_dash_pendaftaran)
             self.ids.lb_dash_belum_uji.text = str(dt_dash_belum_uji)
             self.ids.lb_dash_sudah_uji.text = str(dt_dash_sudah_uji)
@@ -380,50 +672,62 @@ class ScreenMain(MDScreen):
         except Exception as e:
             Logger.error(f"{self.name}: Update Display Error, {e}")
 
-    def exec_reload_database(self):
-        global mydb
-        try:
-            mydb = mysql.connector.connect(host = DB_HOST,user = DB_USER,password = DB_PASSWORD, database = DB_NAME, use_pure = True)
-        except Exception as e:
-            toast('Gagal Menginisiasi Database')
-            Logger.error(f"{self.name}: Gagal Menginisiasi Database, {e}")
-
     def exec_reload_table(self):
-        """Reload tabel antrian khusus fokus pada Smoke (Solar)."""
-        global mydb, db_antrian, db_merk, db_bahan_bakar, db_warna
-        global dt_dash_pendaftaran, dt_dash_belum_uji, dt_dash_sudah_uji
+        """Reload tabel antrian khusus Smoke (Solar). Query berjalan di thread latar belakang."""
+        if getattr(self, '_reload_busy', False):
+            return
+        today = str(time.strftime("%Y-%m-%d", time.localtime()))
 
+        def work(db):
+            cursor = db.cursor()
+            try:
+                cursor.execute(f"SELECT ID, DESCRIPTION FROM {TB_MERK}")
+                merk = cursor.fetchall()
+                cursor.execute(f"SELECT id_warna, nama FROM {TB_WARNA}")
+                warna = cursor.fetchall()
+
+                # Hitung Dashboard khusus Smoke
+                cursor.execute(f"SELECT COUNT(*) FROM {TB_DATA} WHERE DATE(tgl_daftar) = %s AND bahan_bakar = 'S'", (today,))
+                pendaftaran = cursor.fetchone()[0] or 0
+                cursor.execute(f"SELECT COUNT(*) FROM {TB_DATA} WHERE DATE(tgl_daftar) = %s AND bahan_bakar = 'S' AND emission_smoke_flag IN (0, 1)", (today,))
+                sudah_uji = cursor.fetchone()[0] or 0
+
+                # Hanya kendaraan SOLAR ('S') yang BELUM UJI (flag bukan 0 atau 1).
+                # Kolom terakhir (tanggal daftar) dipakai untuk mengunci UPDATE saat SAVE.
+                cursor.execute(f"""
+                    SELECT noantrian, nopol, nouji, statusuji, merk, type, idjeniskendaraan,
+                        jbb, berat_kosong, bahan_bakar, warna, th_buat, emission_smoke_flag,
+                        CAST(DATE(tgl_daftar) AS CHAR)
+                    FROM {TB_DATA}
+                    WHERE bahan_bakar = 'S' AND emission_smoke_flag NOT IN (0, 1) AND DATE(tgl_daftar) = %s
+                """, (today,))
+                antrian = cursor.fetchall()
+            finally:
+                cursor.close()
+            return merk, warna, pendaftaran, sudah_uji, antrian
+
+        def done(result):
+            global db_antrian, db_merk, db_warna
+            global dt_dash_pendaftaran, dt_dash_belum_uji, dt_dash_sudah_uji
+            self._reload_busy = False
+            merk, warna, pendaftaran, sudah_uji, antrian = result
+            db_merk = np.array(merk)
+            db_warna = np.array(warna)
+            dt_dash_pendaftaran = pendaftaran
+            dt_dash_sudah_uji = sudah_uji
+            dt_dash_belum_uji = pendaftaran - sudah_uji
+            db_antrian = np.array(antrian).T if antrian else np.array([])
+            self.render_table()
+
+        def failed(e):
+            self._reload_busy = False
+            toast('Gagal memuat ulang tabel antrian')
+
+        self._reload_busy = True
+        run_db_task(work, done, failed)
+
+    def render_table(self):
         try:
-            cursor = mydb.cursor()
-            today = str(time.strftime("%Y-%m-%d", time.localtime()))
-
-            cursor.execute(f"SELECT ID, DESCRIPTION FROM {TB_MERK}")
-            db_merk = np.array(cursor.fetchall())
-            cursor.execute(f"SELECT id_warna, nama FROM {TB_WARNA}")
-            db_warna = np.array(cursor.fetchall())
-            
-            # Hitung Dashboard khusus Smoke
-            cursor.execute(f"SELECT COUNT(*) FROM {TB_DATA} WHERE DATE(tgl_daftar) = %s AND bahan_bakar = 'S'", (today,))
-            dt_dash_pendaftaran = cursor.fetchone()[0] or 0
-
-            cursor.execute(f"SELECT COUNT(*) FROM {TB_DATA} WHERE DATE(tgl_daftar) = %s AND bahan_bakar = 'S' AND emission_smoke_flag IN (0, 1)", (today,))
-            dt_dash_sudah_uji = cursor.fetchone()[0] or 0
-            
-            dt_dash_belum_uji = dt_dash_pendaftaran - dt_dash_sudah_uji
-            
-            # Query hanya kendaraan SOLAR ('S') yang BELUM UJI (flag bukan 0 atau 1)
-            query_table = f"""
-                SELECT noantrian, nopol, nouji, statusuji, merk, type, idjeniskendaraan, 
-                    jbb, berat_kosong, bahan_bakar, warna, th_buat, emission_smoke_flag 
-                FROM {TB_DATA} 
-                WHERE bahan_bakar = 'S' AND emission_smoke_flag NOT IN (0, 1) AND DATE(tgl_daftar) = %s
-            """
-            cursor.execute(query_table, (today,))
-            result_tb_antrian = cursor.fetchall()
-            
-            db_antrian = np.array(result_tb_antrian).T if result_tb_antrian else np.array([])
-            cursor.close()
-
             # Render ke Layout
             layout_list = self.ids.layout_list
             layout_list.clear_widgets()
@@ -482,7 +786,7 @@ class ScreenMain(MDScreen):
     def on_antrian_row_press(self, instance):
         """Logika klik baris antrian khusus Smoke."""
         global dt_user, dt_no_antri, dt_no_pol, dt_no_uji, dt_sts_uji, dt_merk, dt_type
-        global dt_jns_kend, dt_jbb, dt_brt_ksg, dt_bhn_bkr, dt_warna, dt_thn_buat
+        global dt_jns_kend, dt_jbb, dt_brt_ksg, dt_bhn_bkr, dt_warna, dt_thn_buat, dt_tgl_daftar
 
         try:
             if not dt_user:
@@ -504,6 +808,7 @@ class ScreenMain(MDScreen):
             dt_bhn_bkr  = db_antrian[9, row]
             dt_warna    = db_antrian[10, row]
             dt_thn_buat = db_antrian[11, row]
+            dt_tgl_daftar = db_antrian[13, row]
             
             # Update data ke global App agar bisa dibaca Screensmoketest
             app = MDApp.get_running_app()
@@ -551,10 +856,21 @@ class Screensmoketest(MDScreen):
     dt_no_uji = StringProperty("-")
     dt_jbb = StringProperty("-")       # <--- TAMBAHKAN INI
     dt_thn_buat = StringProperty("-")  # <--- TAMBAHKAN INI
+    batas_lulus = NumericProperty(0.0)     # 0 = belum diketahui (data JBB/tahun tidak valid)
+    suhu_uji_min = NumericProperty(TEMP_HEATER_ON)
+    suhu_uji_max = NumericProperty(TEMP_HEATER_OFF)
 
     def __init__(self, **kwargs):
         super(Screensmoketest, self).__init__(**kwargs)
-        self.peak_temp_val = 0.0 #
+        # Sebelumnya tidak pernah dijadwalkan, sehingga footer layar ini tetap
+        # menampilkan teks/logo bawaan (Sorong), bukan dari config.ini
+        Clock.schedule_once(self.delayed_init, 1)
+        self.peak_temp_val = 0.0
+        self.avg_final_val = 0.0
+        self.smoke_flag_val = None          # None = belum ada hasil yang valid untuk disimpan
+        self.ada_data_simulasi = False      # True jika ada peak hasil mode simulasi di list_peak
+        self._auto_warming_paused = False
+        self._saving = False
     
     def delayed_init(self, dt):
         """Inisialisasi tampilan header/footer secara aman."""
@@ -567,18 +883,45 @@ class Screensmoketest(MDScreen):
         self._safe_update_text('lb_unit', LB_UNIT)
         self._safe_update_text('lb_unit_address', LB_UNIT_ADDRESS)
 
+    def _safe_update_text(self, widget_id, text_val):
+        if widget_id in self.ids: self.ids[widget_id].text = str(text_val)
+
+    def _safe_update_source(self, widget_id, source_path):
+        if widget_id in self.ids: self.ids[widget_id].source = source_path
+
     def on_enter(self, *args):
-        MDApp.get_running_app().send_command("L1")
+        self.reset_hasil()   # pastikan tidak ada hasil kendaraan sebelumnya yang terbawa
+        app = MDApp.get_running_app()
+        try:
+            self.batas_lulus = batas_opasitas(parse_angka(app.dt_jbb), parse_angka(app.dt_thn_buat))
+        except ValueError:
+            self.batas_lulus = 0.0
+        app.send_command("L1")
+        Clock.unschedule(self.check_temp_status)
         Clock.schedule_interval(self.check_temp_status, 0.5)
+
+    def reset_hasil(self):
+        self.list_peak = []
+        self.peak_temp_val = 0.0
+        self.avg_final_val = 0.0
+        self.smoke_flag_val = None
+        self.ada_data_simulasi = False
+        self.hasil_uji = "-"
+        self.hasil_akhir = "- %"
 
     def on_leave(self, *args):
         """Dijalankan otomatis setiap kali meninggalkan layar smoke test"""
-        self.list_peak = []
-        
-        self.peak_temp_val = 0.0
-        
-        self.hasil_uji = "-"
-        self.hasil_akhir = "- %"
+        app = MDApp.get_running_app()
+        app.send_command("L0")   # LED optik hanya perlu menyala di layar uji
+
+        # Hentikan pengecekan suhu; kalau tidak, setiap masuk layar ini jadwalnya bertambah
+        Clock.unschedule(self.check_temp_status)
+        Clock.unschedule(self.stop_and_purge)
+        if self.status_teks == "MEASURING...":
+            self.status_teks = "READY"
+        self.resume_auto_warming()
+
+        self.reset_hasil()
         
         if 'lbl_hasil_k' in self.ids:
             self.ids.lbl_hasil_k.text = "0.00"
@@ -601,12 +944,13 @@ class Screensmoketest(MDScreen):
         if not cal_screen.mode_simulasi:
             self.opasitas_saat_ini = float(app.latest_data[3])
 
-        # Logika tombol start (Range suhu 70-90 C)
-        if 70 <= self.suhu_saat_ini <= 90:
-            self.ids.btn_start.disabled = False
-        else:
-            if self.status_teks == "READY":
-                self.ids.btn_start.disabled = True
+        # Tombol START hanya aktif jika: status READY (tidak sedang ukur/purging),
+        # suhu tabung 70-90 C, dan alat tidak melaporkan error.
+        # Sebelumnya START tetap aktif saat MEASURING, sehingga bisa ditekan dua kali.
+        siap = (self.status_teks == "READY"
+                and TEMP_HEATER_ON <= self.suhu_saat_ini <= TEMP_HEATER_OFF
+                and not app.device_sensor_error())
+        self.ids.btn_start.disabled = not siap
 
     @mainthread
     def update_ui(self, data):
@@ -619,7 +963,13 @@ class Screensmoketest(MDScreen):
         self.status_teks = "MEASURING..."
         self.peak_temp_val = 0.0 # Reset Peak
         self.opasitas_saat_ini = 0.0 # Reset Realtime display
-        
+
+        # Jeda Auto Warming selama pengukuran & purging, supaya heater tidak menyala
+        # lagi di tengah tes ketika suhu turun ke 70 C. Diaktifkan lagi di auto_stop_fan().
+        if app.auto_temp_control:
+            app.auto_temp_control = False
+            self._auto_warming_paused = True
+
         app.send_command("SR0")
         app.send_command("F10")
         app.send_command("F20")
@@ -636,6 +986,9 @@ class Screensmoketest(MDScreen):
             Clock.unschedule(self.update_simulation_test)
             Clock.schedule_interval(self.update_simulation_test, 0.15)
         else:
+            # Peak diambil dari alat (sampling 50 Hz), bukan dari tampilan yang
+            # hanya di-update 2x per detik, supaya puncak asap singkat tidak terlewat.
+            app.reset_opacity_peak()
             self.countdown_val = 10.0
             Clock.schedule_interval(self.update_countdown, 1)
             Clock.schedule_once(self.stop_and_purge, 10)
@@ -643,17 +996,20 @@ class Screensmoketest(MDScreen):
     def update_countdown(self, dt):
         if self.countdown_val > 0:
             self.countdown_val -= 1
-            if self.opasitas_saat_ini > self.peak_temp_val:
-                self.peak_temp_val = self.opasitas_saat_ini
+            peak_alat = MDApp.get_running_app().opacity_peak
+            self.peak_temp_val = max(self.peak_temp_val, self.opasitas_saat_ini, peak_alat)
             return True
-        return False 
+        return False
 
     def stop_and_purge(self, dt):
         app = MDApp.get_running_app()
-        
+
         # Hentikan semua schedule agar tidak double hitung
         Clock.unschedule(self.update_simulation_test)
         Clock.unschedule(self.update_countdown)
+
+        if not self.manager.get_screen('screen_Calibration').mode_simulasi:
+            self.peak_temp_val = max(self.peak_temp_val, app.opacity_peak)
 
         # Jika peak masih 0 (kasus langka), ambil nilai terakhir display
         if self.peak_temp_val <= 0:
@@ -662,6 +1018,8 @@ class Screensmoketest(MDScreen):
         # Simpan ke riwayat
         if self.peak_temp_val > 0:
             self.list_peak.append(self.peak_temp_val)
+            if self.manager.get_screen('screen_Calibration').mode_simulasi:
+                self.ada_data_simulasi = True
             toast(f"Peak Tercatat: {self.peak_temp_val}%")
         
         self.status_teks = "PURGING..."
@@ -679,7 +1037,13 @@ class Screensmoketest(MDScreen):
         app.send_command("F10")
         app.send_command("F20")
         self.status_teks = "READY"
+        self.resume_auto_warming()
         toast("Purging Otomatis Selesai")
+
+    def resume_auto_warming(self):
+        if self._auto_warming_paused:
+            self._auto_warming_paused = False
+            MDApp.get_running_app().auto_temp_control = True
     
     def reset_to_ready(self, dt):
         app = MDApp.get_running_app()
@@ -710,20 +1074,18 @@ class Screensmoketest(MDScreen):
         # Logika Ambil JBB & Tahun untuk evaluasi status (LULUS/TIDAK)
         app = MDApp.get_running_app()
         try:
-            jbb = int("".join(filter(str.isdigit, app.dt_jbb)))
-            tahun = int("".join(filter(str.isdigit, app.dt_thn_buat)))
-            
-            # Hitung Limit sesuai tabel
-            limit = 100.0
-            if jbb <= 3500:
-                limit = 65.0 if tahun < 2010 else 40.0 if tahun <= 2021 else 30.0
-            else:
-                limit = 65.0 if tahun < 2010 else 40.0 if tahun <= 2021 else 35.0
-            
+            # parse_angka: '3500.00' harus jadi 3500, bukan 350000
+            limit = batas_opasitas(parse_angka(app.dt_jbb), parse_angka(app.dt_thn_buat))
+            self.batas_lulus = limit
+
             self.hasil_uji = "LULUS" if self.avg_final_val <= limit else "TIDAK LULUS"
             self.smoke_flag_val = 1 if self.hasil_uji == "LULUS" else 0
-        except:
+        except Exception as e:
+            # Jangan biarkan status kendaraan sebelumnya ikut tersimpan
             self.hasil_uji = "ERROR DATA"
+            self.smoke_flag_val = None
+            Logger.error(f"Calculate: JBB/tahun tidak valid (jbb={app.dt_jbb!r}, tahun={app.dt_thn_buat!r}), {e}")
+            toast("Data JBB / tahun pembuatan kendaraan tidak valid, hasil tidak bisa disimpan")
 
         # Update UI Labels
         self.ids.lbl_hasil_opasitas.text = f"{self.avg_final_val} %"
@@ -737,48 +1099,71 @@ class Screensmoketest(MDScreen):
         toast("Hasil Kalkulasi Terupdate")
 
     def exec_save_diesel(self):
-        """Menyimpan hasil ke database"""
-        if self.hasil_uji == "-" or self.avg_final_val == 0.0:
+        """Menyimpan hasil ke database (di thread latar belakang)."""
+        global dt_no_antri, dt_no_pol, dt_tgl_daftar, dt_id_user
+
+        if self._saving:
+            return
+        cal_screen = self.manager.get_screen('screen_Calibration')
+        if cal_screen.mode_simulasi or self.ada_data_simulasi:
+            toast("Hasil dari Mode Kalibrasi/Simulasi tidak boleh disimpan. Matikan mode tersebut dan ulangi pengujian.")
+            return
+        if self.hasil_uji not in ("LULUS", "TIDAK LULUS") or self.smoke_flag_val is None or not self.list_peak:
             toast("Tekan CALCULATE terlebih dahulu!")
             return
 
-        # Pastikan dt_id_user dipanggil di baris global ini
-        global mydb, dt_no_antri, dt_id_user 
-        
-        try:
-            now = datetime.datetime.now()
-            waktu_simpan = now.strftime("%Y-%m-%d %H:%M:%S")
-            cursor = mydb.cursor()
-            
-            sql = f"""UPDATE {TB_DATA} SET 
-                      emission_smoke_value = %s, 
-                      emission_smoke_flag = %s,
-                      emission_user = %s,    
-                      emission_post = %s
-                      WHERE noantrian = %s"""
+        waktu_simpan = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Kunci ke kendaraan yang tepat: nomor antrean saja bisa berulang di hari lain
+        kunci = (str(dt_no_antri), str(dt_no_pol), str(dt_tgl_daftar))
+        nilai = (self.avg_final_val, self.smoke_flag_val, dt_id_user, waktu_simpan)
 
-            val = (self.avg_final_val, self.smoke_flag_val, dt_id_user, waktu_simpan, dt_no_antri)
-            
-            cursor.execute(sql, val)
-            mydb.commit()
+        def work(db):
+            cursor = db.cursor()
+            try:
+                cursor.execute(
+                    f"SELECT COUNT(*) FROM {TB_DATA} WHERE noantrian = %s AND nopol = %s AND DATE(tgl_daftar) = %s",
+                    kunci)
+                jumlah = cursor.fetchone()[0]
+                if jumlah != 1:
+                    return jumlah   # jangan UPDATE kalau kendaraannya tidak tepat satu
+                cursor.execute(f"""UPDATE {TB_DATA} SET
+                                      emission_smoke_value = %s,
+                                      emission_smoke_flag = %s,
+                                      emission_user = %s,
+                                      emission_post = %s
+                                  WHERE noantrian = %s AND nopol = %s AND DATE(tgl_daftar) = %s""",
+                               nilai + kunci)
+                db.commit()
+                return 1
+            finally:
+                cursor.close()
 
+        def done(jumlah):
+            self._saving = False
+            if jumlah != 1:
+                toast(f"Data TIDAK disimpan: ditemukan {jumlah} data kendaraan yang cocok (seharusnya 1). Hubungi admin.")
+                Logger.error(f"Save: {jumlah} baris cocok untuk antrian/nopol/tanggal {kunci}, UPDATE dibatalkan")
+                return
+            Logger.info(f"Save: antrian={kunci[0]} nopol={kunci[1]} tgl={kunci[2]} nilai={nilai[0]} flag={nilai[1]} user={nilai[2]}")
             toast(f"Data Berhasil Disimpan oleh ID: {dt_id_user}")
             self.exec_print_pdf()
             self.exec_navigate_main()
 
-        except Exception as e:
-            Logger.error(f"Save Error: {e}")
+        def failed(e):
+            self._saving = False
             toast("Gagal menyimpan ke Database!")
+
+        self._saving = True
+        toast("Menyimpan data...")
+        run_db_task(work, done, failed)
 
     def exec_print_pdf(self):
         """Cetak hasil uji opasitas asap diesel ke PDF."""
         global dt_no_antri, dt_no_pol, dt_no_uji, dt_sts_uji, dt_merk, dt_type
         global dt_jns_kend, dt_jbb, dt_brt_ksg, dt_bhn_bkr, dt_warna, dt_thn_buat
-        global dt_user, db_merk, db_warna
+        global dt_user, dt_id_user, db_merk, db_warna
 
         try:
-            print_datetime = str(time.strftime("%Y/%m/%d %H:%M:%S", time.localtime()))
-
             try:
                 merk_row = db_merk[db_merk[:, 0] == dt_merk]
                 merk_text = merk_row[0, 1] if merk_row.size > 0 else str(dt_merk)
@@ -791,83 +1176,31 @@ class Screensmoketest(MDScreen):
             except Exception:
                 warna_text = str(dt_warna)
 
-            bahan_bakar_text = "Solar" if dt_bhn_bkr == 'S' else dt_bhn_bkr
             sts_uji_map = {'B': 'Berkala', 'U': 'Uji Ulang', 'BR': 'Baru', 'NB': 'Numpang Uji'}
-            sts_uji_text = sts_uji_map.get(dt_sts_uji, 'Mutasi')
-            k_text = self.ids.lbl_hasil_k.text if 'lbl_hasil_k' in self.ids else "0.00"
-
-            pdf = FPDF()
-            pdf.add_page()
-            pdf.set_xy(0, 2)
-            pdf.image(f"assets/images/{IMG_LOGO_DISHUB}", w=30.0, h=0, x=20)
-            pdf.set_xy(0, 2)
-            pdf.image(f"assets/images/{IMG_LOGO_PEMKAB}", w=30.0, h=0, x=180)
-            pdf.set_font('Arial', 'B', 24.0)
-            pdf.cell(ln=1, h=5.0, w=0)
-            pdf.cell(ln=1, h=15.0, align='C', w=0, txt=LB_DISHUB, border=0)
-            pdf.cell(ln=1, h=15.0, align='C', w=0, txt=LB_UNIT, border=0)
-            pdf.cell(ln=1, h=5.0, w=0)
-
-            # Blok Info Kendaraan
-            pdf.set_font('Arial', 'B', 14.0)
-            pdf.cell(ln=0, h=10.0, align='L', w=0, txt=f"Tanggal: {print_datetime}", border=0)
-            pdf.cell(ln=1, h=10.0, align='R', w=0, txt=f"No Reg Kend: {dt_no_pol}", border=0)
-            pdf.cell(ln=0, h=10.0, align='L', w=0, txt=f"No Antrian: {dt_no_antri}", border=0)
-            pdf.cell(ln=1, h=10.0, align='R', w=0, txt=f"No Uji: {dt_no_uji}", border=0)
-            pdf.cell(ln=1, h=10.0, align='L', w=0, txt=f"Jenis Pengujian: {sts_uji_text}", border=0)
-            pdf.cell(ln=1, h=10.0, align='L', w=0, txt=f"Jenis Kendaraan: {dt_jns_kend}", border=0)
-            pdf.cell(ln=0, h=10.0, align='L', w=0, txt=f"Merk/Type: {merk_text} / {dt_type}", border=0)
-            pdf.cell(ln=1, h=10.0, align='R', w=0, txt=f"Warna: {warna_text}", border=0)
-            pdf.cell(ln=0, h=10.0, align='L', w=0, txt=f"JBB: {dt_jbb}", border=0)
-            pdf.cell(ln=1, h=10.0, align='R', w=0, txt=f"Berat Kosong: {dt_brt_ksg}", border=0)
-            pdf.cell(ln=1, h=10.0, align='L', w=0, txt=f"Bahan Bakar: {bahan_bakar_text}  |  Thn Buat: {dt_thn_buat}", border=0)
-            pdf.cell(ln=1, h=5.0, w=0)
-
-            # Section Tabel: DIESEL SMOKE OPACITY (mengikuti pola tabel AXLE LOAD/REM)
-            pdf.set_font('Arial', 'B', 14.0)
-            pdf.cell(ln=1, h=8.0, align='L', w=0, txt="DIESEL SMOKE OPACITY", border=0)
-
-            col_no, col_val = 40, 60
-            pdf.set_font('Arial', 'B', 11.0)
-            pdf.cell(ln=0, h=7.0, align='C', w=col_no, txt="Percobaan", border=1)
-            pdf.cell(ln=1, h=7.0, align='C', w=col_val, txt="Nilai Opasitas", border=1)
-
-            pdf.set_font('Arial', '', 11.0)
-            list_peak = getattr(self, 'list_peak', []) or []
-            for idx, val in enumerate(list_peak, start=1):
-                pdf.cell(ln=0, h=7.0, align='C', w=col_no, txt=f"Percobaan {idx}", border=1)
-                pdf.cell(ln=1, h=7.0, align='C', w=col_val, txt=f"{val:.1f} %", border=1)
-
-            pdf.set_font('Arial', 'B', 11.0)
-            pdf.cell(ln=0, h=7.0, align='C', w=col_no, txt="Rata-rata", border=1)
-            pdf.cell(ln=1, h=7.0, align='C', w=col_val, txt=f"{self.avg_final_val} %", border=1)
-            pdf.cell(ln=1, h=3.0, w=0)
-
-            pdf.set_font('Arial', '', 12.0)
-            pdf.cell(ln=1, h=8.0, align='L', w=0, txt=f"Koefisien (m-1) : {k_text}", border=0)
-            pdf.cell(ln=1, h=8.0, align='L', w=0, txt=f"Petugas : {dt_user}", border=0)
-            pdf.set_font('Arial', 'B', 12.0)
-            pdf.cell(ln=1, h=8.0, align='L', w=0, txt=f"Status Pengujian : {self.hasil_uji}", border=0)
-            pdf.cell(ln=1, h=6.0, w=0)
-
-            # Resume Akhir (mengikuti pola "Resume Hasil Pengujian" pada laporan)
-            pdf.set_font('Arial', '', 14.0)
-            pdf.cell(ln=1, h=10.0, align='C', w=0, txt="Resume Hasil Pengujian", border=0)
-            pdf.set_font('Arial', 'B', 24.0)
-            pdf.cell(ln=1, h=15.0, align='C', w=0, txt=self.hasil_uji, border=0)
+            data = {
+                'waktu': datetime.datetime.now(),
+                'no_antrian': dt_no_antri, 'no_pol': dt_no_pol, 'no_uji': dt_no_uji,
+                'jenis_pengujian': sts_uji_map.get(dt_sts_uji, 'Mutasi'),
+                'jenis_kendaraan': dt_jns_kend,
+                'merk': merk_text, 'tipe': dt_type, 'warna': warna_text,
+                'jbb': dt_jbb, 'berat_kosong': dt_brt_ksg,
+                'bahan_bakar': "Solar" if dt_bhn_bkr == 'S' else dt_bhn_bkr,
+                'tahun': dt_thn_buat,
+                'list_peak': list(self.list_peak),
+                'rata_rata': self.avg_final_val,
+                'batas': self.batas_lulus,
+                'k': self.ids.lbl_hasil_k.text if 'lbl_hasil_k' in self.ids else "0.00",
+                'hasil': self.hasil_uji,
+                'petugas': dt_user, 'id_petugas': dt_id_user,
+            }
 
             documents_dir = os.path.join(os.environ["USERPROFILE"], "Documents")
-
             folder_name = f"Hasil_Uji_VIIMS_Diesel_Opacity_{time.strftime('%Y-%m-%d', time.localtime())}"
             date_folder_path = os.path.join(documents_dir, folder_name)
+            os.makedirs(date_folder_path, exist_ok=True)
+            pdf_path = os.path.join(date_folder_path, f"Hasil_Uji_No_{dt_no_antri}.pdf")
 
-            if not os.path.exists(date_folder_path):
-                os.makedirs(date_folder_path)
-
-            pdf_filename = f"Hasil_Uji_No_{dt_no_antri}.pdf"
-            pdf_path = os.path.join(date_folder_path, pdf_filename)
-
-            pdf.output(pdf_path, 'F')
+            buat_pdf_hasil_uji(data, pdf_path)
             toast(f"PDF tersimpan: {pdf_path}")
             os.startfile(pdf_path)
             Logger.info(f"{self.name}: PRINT_PDF_DIESEL antrian={dt_no_antri} nopol={dt_no_pol} path={pdf_path}")
@@ -981,22 +1314,28 @@ class ScreenCalibration(MDScreen):
         app = MDApp.get_running_app()
         if app.auto_temp_control:
             self.ids.btn_auto_warm.md_bg_color = [1, 0.76, 0.03, 1]
-            self.ids.btn_auto_warm.text = "WARMING UP PROCCESS..."
+            self.ids.btn_auto_warm.text = "PROSES PEMANASAN..."
 
     def on_leave(self, *args):
         pass
 
     def refresh_ports(self):
         try:
+            app = MDApp.get_running_app()
             ports = [port.device for port in serial.tools.list_ports.comports()]
+            saved_port = config.get('app', 'SERIAL_PORT', fallback='')
             if 'port_spinner' in self.ids:
                 self.ids.port_spinner.values = ports
-                if ports:
+                if app.running and app.ser:
+                    self.ids.port_spinner.text = app.ser.port   # tampilkan port yang sedang dipakai
+                elif saved_port in ports:
+                    self.ids.port_spinner.text = saved_port
+                elif ports:
                     self.ids.port_spinner.text = ports[0]
                 else:
                     self.ids.port_spinner.text = "Pilih Port"
         except Exception as e:
-            pass
+            Logger.error(f"{self.name}: refresh port gagal, {e}")
 
     def toggle_connection(self):
         app = MDApp.get_running_app()
@@ -1005,40 +1344,56 @@ class ScreenCalibration(MDScreen):
             if port == "Pilih Port" or not port:
                 toast("Pilih Port Valid!")
                 return
-            try:
-                app.ser = serial.Serial(port, 115200, timeout=1)
-                app.running = True
-
-                self.ids.btn_test_sim.disabled = False
-                adc_t = config.get('app', 'ADC_TERANG', fallback="2786.4")
-                adc_g = config.get('app', 'ADC_GELAP', fallback="2664.0")
-                self.send(f"CAL_T:{adc_t}")
-                time.sleep(0.1)
-                self.send(f"CAL_G:{adc_g}")
-                
-                self.ids.btn_connect.text = "DISCONNECT"
-                self.ids.btn_connect.md_bg_color = [0.87, 0.13, 0.13, 1]
-                
-                self.ids.lbl_conn_status.text = f"CONNECTED: {port}"
-                self.ids.lbl_conn_status.theme_text_color = "Custom"
-                self.ids.lbl_conn_status.text_color = [0.17, 0.63, 0.17, 1] 
-                
-                threading.Thread(target=app.read_serial_global, daemon=True).start()
-                toast("Berhasil Terhubung!")
-            except Exception as e:
-                toast(f"Gagal: {e}")
-                
+            self.connect_port(port)
         else:
-            app.running = False
-            if app.ser: app.ser.close()
-            self.ids.btn_test_sim.disabled = True
-            self.ids.btn_connect.text = "CONNECT"
-            self.ids.btn_connect.md_bg_color = [0.17, 0.63, 0.17, 1] # Ganti tombol jadi Hijau
-            
-            self.ids.lbl_conn_status.text = "DISCONNECTED"
-            self.ids.lbl_conn_status.theme_text_color = "Custom"
-            self.ids.lbl_conn_status.text_color = [0.87, 0.13, 0.13, 1] # Merah [cite: 2026-03-09]
-            self.ids.lbl_conn_status.opacity = 1.0 # Tetap 100% agar terbaca jelas [cite: 2026-03-09]
+            app.close_serial()
+            self.set_disconnected_ui()
+
+    def connect_port(self, port, silent=False):
+        """Sambungkan ke alat. Port yang berhasil disimpan di config untuk auto-connect."""
+        app = MDApp.get_running_app()
+        try:
+            # Kalibrasi dikirim otomatis oleh app setelah data pertama dari alat diterima
+            app.open_serial(port)
+        except Exception as e:
+            Logger.error(f"{self.name}: gagal connect ke {port}, {e}")
+            toast(f"Gagal terhubung ke {port}: {e}")
+            return False
+
+        self.ids.btn_test_sim.disabled = False
+        self.ids.btn_connect.text = "DISCONNECT"
+        self.ids.btn_connect.md_bg_color = [0.87, 0.13, 0.13, 1]
+        self.ids.lbl_conn_status.text = f"CONNECTED: {port}"
+        self.ids.lbl_conn_status.theme_text_color = "Custom"
+        self.ids.lbl_conn_status.text_color = [0.17, 0.63, 0.17, 1]
+        if 'port_spinner' in self.ids:
+            self.ids.port_spinner.text = port
+
+        if config.get('app', 'SERIAL_PORT', fallback='') != port:
+            try:
+                config['app']['SERIAL_PORT'] = port
+                save_config()
+            except Exception as e:
+                Logger.error(f"{self.name}: gagal simpan port ke config, {e}")
+        toast(f"Alat terhubung otomatis di {port}" if silent else "Berhasil Terhubung!")
+        return True
+
+    def set_disconnected_ui(self):
+        self.perekaman_aktif = False
+        Clock.unschedule(self.update_average_normal)
+        self.ids.btn_test_sim.disabled = True
+        self.ids.btn_connect.text = "CONNECT"
+        self.ids.btn_connect.md_bg_color = [0.17, 0.63, 0.17, 1] # Ganti tombol jadi Hijau
+
+        self.ids.lbl_conn_status.text = "DISCONNECTED"
+        self.ids.lbl_conn_status.theme_text_color = "Custom"
+        self.ids.lbl_conn_status.text_color = [0.87, 0.13, 0.13, 1] # Merah [cite: 2026-03-09]
+        self.ids.lbl_conn_status.opacity = 1.0 # Tetap 100% agar terbaca jelas [cite: 2026-03-09]
+
+        self.ids.btn_auto_warm.md_bg_color = [0.9, 0.9, 0.9, 1]
+        self.ids.btn_auto_warm.text = "AUTO WARMING UP (70°C - 90°C)"
+        if "HEATER" in self.btn_status:
+            self.update_btn_ui("HEATER", "OFF")
 
     def send(self, cmd):
         return MDApp.get_running_app().send_command(cmd)
@@ -1148,26 +1503,28 @@ class ScreenCalibration(MDScreen):
                         self.ids.lbl_opasitas.text_color = [0, 0, 0, 1] # Hitam/Normal
 
             # 2. Update sensor pendukung lainnya (Selalu update agar tidak terlihat freeze)
-            if 'lbl_gas' in self.ids: self.ids.lbl_gas.text = f"{float(data[0]):.1f} C"
-            if 'lbl_tabung' in self.ids: self.ids.lbl_tabung.text = f"{chamber_temp:.1f} C"
+            if 'lbl_gas' in self.ids: self.ids.lbl_gas.text = f"{float(data[0]):.1f} °C"
+            if 'lbl_tabung' in self.ids: self.ids.lbl_tabung.text = f"{chamber_temp:.1f} °C"
             if 'lbl_pres' in self.ids: self.ids.lbl_pres.text = data[2]
             if 'lbl_adc_raw' in self.ids: self.ids.lbl_adc_raw.text = data[4]
             
-            # 3. Logika Auto Warming (Tetap berjalan di background)
-            if self.auto_temp_control:
-                if chamber_temp >= 90.0 and self.heater_is_on:
-                    self.heater_is_on = False
-                    self.send("SR0")
-                    self.update_btn_ui("HEATER (PWM 60)", "OFF")
+            # 3. Tampilan status heater & auto warming.
+            # Kontrol heater-nya sendiri dijalankan di App.run_auto_temp_control (thread serial),
+            # di sini hanya menampilkan status heater aktual yang dilaporkan alat.
+            app = MDApp.get_running_app()
+            if app.firmware_has_status and "HEATER" in self.btn_status:
+                self.update_btn_ui("HEATER", "ON" if app.heater_is_on else "OFF")
+
+            if app.auto_temp_control:
+                if app.device_status & (ST_NTC_ERR | ST_OVERTEMP):
+                    self.ids.btn_auto_warm.md_bg_color = [0.87, 0.13, 0.13, 1]
+                    self.ids.btn_auto_warm.text = "HEATER DIMATIKAN ALAT - CEK SENSOR SUHU"
+                elif TEMP_HEATER_ON <= chamber_temp <= TEMP_HEATER_OFF:
                     self.ids.btn_auto_warm.md_bg_color = [0.17, 0.8, 0.25, 1]
                     self.ids.btn_auto_warm.text = "SUHU TERJAGA (70-90°C) - SIAP UJI"
-
-                elif chamber_temp <= 70.0 and not self.heater_is_on:
-                    self.heater_is_on = True
-                    self.send("SR1")
-                    self.update_btn_ui("HEATER (PWM 60)", "ON")
+                else:
                     self.ids.btn_auto_warm.md_bg_color = [1, 0.76, 0.03, 1]
-                    self.ids.btn_auto_warm.text = "AUTO WARMING..."
+                    self.ids.btn_auto_warm.text = "PROSES PEMANASAN..."
 
         except (ValueError, IndexError):
             pass
@@ -1175,7 +1532,7 @@ class ScreenCalibration(MDScreen):
     def toggle_auto_warming(self):
         app = MDApp.get_running_app()
         if not app.running:
-            toast("Sambungkan Bluetooth dulu!")
+            toast("Sambungkan alat dulu!")
             return
 
         if not app.auto_temp_control:
@@ -1185,7 +1542,7 @@ class ScreenCalibration(MDScreen):
             self.send("F10"); self.send("F20"); self.send("S0"); self.send("L0")
             self.send("SR1")
             self.ids.btn_auto_warm.md_bg_color = [1, 0.76, 0.03, 1]
-            self.ids.btn_auto_warm.text = "WARMING UP PROCCESS..."
+            self.ids.btn_auto_warm.text = "PROSES PEMANASAN..."
         else:
             app.auto_temp_control = False
             app.heater_is_on = False
@@ -1199,7 +1556,7 @@ class ScreenCalibration(MDScreen):
         container.clear_widgets()
         
         aktuators = [
-            ("HEATER (PWM 60)", "SR1", "SR0"),
+            ("HEATER", "SR1", "SR0"),
             ("COOLING FAN 1", "F11", "F10"),
             ("COOLING FAN 2", "F21", "F20"),
             ("SOLENOID VALVE", "S1", "S0"),
@@ -1240,10 +1597,10 @@ class ScreenCalibration(MDScreen):
     def control_action(self, label, cmd, state):
         if self.send(cmd):
             # Interlock Safety Manual
-            if label == "HEATER (PWM 60)" and state == "ON":
+            if label == "HEATER" and state == "ON":
                 self.update_btn_ui("SOLENOID VALVE", "OFF")
             elif label == "SOLENOID VALVE" and state == "ON":
-                self.update_btn_ui("HEATER (PWM 60)", "OFF")
+                self.update_btn_ui("HEATER", "OFF")
             self.update_btn_ui(label, state)
 
     def update_btn_ui(self, label, state):
@@ -1262,31 +1619,43 @@ class ScreenCalibration(MDScreen):
         self.btn_status[label]["on"].text_color = text_black
         self.btn_status[label]["off"].text_color = text_black
 
+    def _validate_cal(self, text, terang):
+        """Kembalikan nilai ADC kalibrasi yang valid, atau None (dengan toast) jika tidak valid."""
+        try:
+            val = float(text.strip().replace(',', '.'))
+        except ValueError:
+            toast("Nilai ADC harus berupa angka!")
+            return None
+        if not (0 < val < 4095):
+            toast("Nilai ADC harus di antara 0 dan 4095!")
+            return None
+        pasangan = config.getfloat('app', 'ADC_GELAP' if terang else 'ADC_TERANG',
+                                   fallback=2664.0 if terang else 2786.4)
+        adc_t, adc_g = (val, pasangan) if terang else (pasangan, val)
+        if adc_t <= adc_g:
+            toast(f"ADC terang ({adc_t}) harus lebih besar dari ADC gelap ({adc_g})!")
+            return None
+        return val
+
+    def _save_cal(self, key, cmd, terang, label):
+        val = self._validate_cal(self.ids[key].text, terang)
+        if val is None:
+            return
+        if not self.send(f"{cmd}:{val}"):
+            toast("Gagal mengirim ke alat. Pastikan alat sudah terhubung!")
+            return
+        try:
+            config['app']['ADC_TERANG' if terang else 'ADC_GELAP'] = str(val)
+            save_config()
+            toast(f"{label} disimpan ke Config: {val}")
+        except Exception as e:
+            toast(f"Gagal simpan config: {e}")
+
     def update_cal_terang(self):
-        val = self.ids.ent_adc_terang.text
-        if self.send(f"CAL_T:{val}"):
-            try:
-                # Simpan ke memori config saat ini
-                config['app']['ADC_TERANG'] = str(val)
-                # Tulis secara fisik ke file config.ini
-                with open(config_full_path, 'w') as configfile:
-                    config.write(configfile)
-                toast(f"Baseline 0% disimpan ke Config: {val}")
-            except Exception as e:
-                toast(f"Gagal simpan config: {e}")
+        self._save_cal('ent_adc_terang', 'CAL_T', True, "Baseline 0%")
 
     def update_cal_gelap(self):
-        val = self.ids.ent_adc_gelap.text
-        if self.send(f"CAL_G:{val}"):
-            try:
-                # Simpan ke memori config saat ini
-                config['app']['ADC_GELAP'] = str(val)
-                # Tulis secara fisik ke file config.ini
-                with open(config_full_path, 'w') as configfile:
-                    config.write(configfile)
-                toast(f"Baseline 100% disimpan ke Config: {val}")
-            except Exception as e:
-                toast(f"Gagal simpan config: {e}")
+        self._save_cal('ent_adc_gelap', 'CAL_G', False, "Baseline 100%")
 
     def exec_navigate_main(self):
         self.manager.current = 'screen_main'
@@ -1303,11 +1672,36 @@ class DieselsmokemeterApp(MDApp):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.ser = None
+        self.ser_lock = threading.Lock()
         self.running = False
         self.auto_temp_control = False
         self.heater_is_on = False
         self.latest_data = ["0", "0", "0", "0", "0"] # [suhuGas, suhuTabung, rawPres, opasitas, rataADC]
+        self.device_status = 0          # bitmask ST_* dari firmware (0 untuk firmware lama)
+        self.firmware_has_status = False
+        self.opacity_peak = 0.0         # opasitas tertinggi sejak reset_opacity_peak()
+        self.cal_pending = False        # kirim kalibrasi saat data pertama dari alat diterima
+        self._last_error_bits = 0
         Window.bind(on_resize=self.on_window_resize)
+
+    def on_start(self):
+        # Sambungkan otomatis ke port alat terakhir, setelah semua layar selesai diinisialisasi
+        Clock.schedule_once(self.auto_connect, 2)
+
+    def auto_connect(self, dt):
+        port = config.get('app', 'SERIAL_PORT', fallback='')
+        if not port or self.running:
+            return
+        available = [p.device for p in serial.tools.list_ports.comports()]
+        if port not in available:
+            toast(f"Alat tidak terdeteksi di {port}. Sambungkan lewat menu Kalibrasi.")
+            Logger.warning(f"Auto-connect: {port} tidak ditemukan, port tersedia: {available}")
+            return
+        self.root.get_screen('screen_Calibration').connect_port(port, silent=True)
+
+    def on_stop(self):
+        # Pastikan heater mati saat aplikasi ditutup
+        self.close_serial()
 
     def build(self):
         global window_size_x, window_size_y
@@ -1373,39 +1767,175 @@ class DieselsmokemeterApp(MDApp):
         Builder.load_file('main.kv')
         return RootScreen()
 
-    def send_command(self, cmd):
-        if self.ser and self.ser.is_open:
+    # ---------------- Koneksi serial ke alat ----------------
+
+    def open_serial(self, port):
+        """Buka port tanpa me-reset ESP32.
+
+        Board ESP32 dengan USB (CH340/CP2102) akan restart jika DTR/RTS aktif saat port
+        dibuka. Kalau itu terjadi, perintah kalibrasi yang dikirim saat ESP32 masih
+        booting akan hilang. Karena itu DTR/RTS dimatikan sebelum port dibuka, dan
+        kalibrasi baru dikirim setelah data pertama dari alat diterima.
+        """
+        ser = serial.Serial()
+        ser.port = port
+        ser.baudrate = SERIAL_BAUDRATE
+        ser.timeout = 0.2
+        ser.write_timeout = 1
+        ser.dtr = False
+        ser.rts = False
+        ser.open()
+
+        self.ser = ser
+        self.latest_data = ["0", "0", "0", "0", "0"]
+        self.device_status = 0
+        self.firmware_has_status = False
+        self._last_error_bits = 0
+        self.heater_is_on = False
+        self.cal_pending = True
+        self.running = True
+        threading.Thread(target=self.read_serial_global, args=(ser,), daemon=True).start()
+
+    def close_serial(self):
+        self.running = False
+        self.auto_temp_control = False
+        self.heater_is_on = False
+        if self.ser:
+            # Matikan heater sebelum menutup koneksi. Firmware juga mematikannya
+            # sendiri setelah 5 detik tanpa komunikasi.
+            self.send_command("SR0")
             try:
-                self.ser.write((cmd + "\n").encode())
-                return True
-            except:
-                return False
+                self.ser.close()
+            except Exception:
+                pass
+        self.ser = None
+        self.latest_data = ["0", "0", "0", "0", "0"]
+        self.device_status = 0
+
+    def send_command(self, cmd):
+        with self.ser_lock:
+            if self.ser and self.ser.is_open:
+                try:
+                    self.ser.write((cmd + "\n").encode())
+                    return True
+                except Exception as e:
+                    Logger.error(f"Serial: gagal kirim '{cmd}', {e}")
+                    return False
         return False
 
-    def read_serial_global(self):
-        while self.running:
-            if self.ser and self.ser.in_waiting > 0:
-                try:
-                    line = self.ser.readline().decode('utf-8').strip()
-                    data = line.split(',')
-                    if len(data) == 5:
-                        self.latest_data = data
-                        suhu_tabung = float(data[1])
-                        
-                        if self.auto_temp_control:
-                            if suhu_tabung >= 90.0 and self.heater_is_on:
-                                self.heater_is_on = False
-                                self.send_command("SR0")
-                            elif suhu_tabung <= 70.0 and not self.heater_is_on:
-                                self.heater_is_on = True
-                                self.send_command("SR1")
-                        
-                        self.distribute_data_to_screens(data)
-                except:
-                    pass
+    def send_calibration(self):
+        adc_t = config.get('app', 'ADC_TERANG', fallback="2786.4")
+        adc_g = config.get('app', 'ADC_GELAP', fallback="2664.0")
+        self.send_command(f"CAL_T:{adc_t}")
+        self.send_command(f"CAL_G:{adc_g}")
+        Logger.info(f"Serial: kalibrasi dikirim CAL_T={adc_t} CAL_G={adc_g}")
+
+    def reset_opacity_peak(self):
+        self.opacity_peak = 0.0
+
+    def read_serial_global(self, ser):
+        last_ping = 0.0
+        # Thread berhenti jika koneksi ditutup atau diganti koneksi baru
+        while self.running and self.ser is ser:
+            try:
+                now = time.monotonic()
+                if now - last_ping >= PING_INTERVAL_S:
+                    self.send_command("PING")
+                    last_ping = now
+                raw = ser.readline()   # timeout 0.2 s, tidak membebani CPU
+            except (serial.SerialException, OSError, TypeError) as e:
+                if self.running and self.ser is ser:
+                    Logger.error(f"Serial: koneksi terputus, {e}")
+                    self.on_connection_lost()
+                return
+
+            if not raw:
+                continue
+            line = raw.decode('utf-8', errors='ignore').strip()
+            if not line:
+                continue
+
+            # Pesan info dari firmware, bukan data
+            if line.startswith('#'):
+                Logger.info(f"Device: {line}")
+                if line.startswith('#READY'):
+                    # Alat baru saja (re)start: kirim ulang kalibrasi
+                    self.cal_pending = True
+                continue
+
+            data = line.split(',')
+            if len(data) < 5:
+                continue
+            try:
+                suhu_tabung = float(data[1])
+                opasitas = float(data[3])
+                for value in data[:5]:
+                    float(value)
+                if len(data) >= 7:
+                    peak = float(data[5])
+                    status = int(data[6])
+                else:
+                    peak = opasitas
+                    status = 0
+            except ValueError:
+                continue    # baris rusak (misalnya sisa log boot ESP32)
+
+            self.latest_data = data[:5]
+            self.device_status = status
+            self.firmware_has_status = len(data) >= 7
+            if self.firmware_has_status:
+                # Status heater diambil dari alat, bukan tebakan aplikasi, supaya tetap
+                # sinkron walaupun firmware mematikan heater sendiri (overtemp/watchdog).
+                self.heater_is_on = bool(status & ST_HEATER_ON)
+            if peak > self.opacity_peak:
+                self.opacity_peak = peak
+
+            if self.cal_pending:
+                self.cal_pending = False
+                self.send_calibration()
+
+            self.run_auto_temp_control(suhu_tabung, status)
+            self.distribute_data_to_screens(self.latest_data)
+
+    def run_auto_temp_control(self, suhu_tabung, status):
+        if not self.auto_temp_control:
+            return
+        if status & (ST_NTC_ERR | ST_OVERTEMP):
+            return  # firmware sudah mematikan heater dan akan menolak SR1
+        if suhu_tabung >= TEMP_HEATER_OFF and self.heater_is_on:
+            self.heater_is_on = False
+            self.send_command("SR0")
+        elif suhu_tabung <= TEMP_HEATER_ON and not self.heater_is_on:
+            self.heater_is_on = True
+            self.send_command("SR1")
+
+    def device_sensor_error(self):
+        """True jika alat melaporkan kondisi yang membuat pengujian tidak boleh dimulai."""
+        return bool(self.device_status & (ST_NTC_ERR | ST_OVERTEMP | ST_CAL_ERR))
+
+    @mainthread
+    def on_connection_lost(self):
+        self.close_serial()
+        try:
+            self.root.get_screen('screen_Calibration').set_disconnected_ui()
+        except Exception as e:
+            Logger.error(f"Serial: gagal update UI, {e}")
+        toast("Koneksi ke alat terputus! Periksa kabel USB.")
+
+    def notify_status_change(self):
+        error_bits = self.device_status & ST_ERROR_MASK
+        new_bits = error_bits & ~self._last_error_bits
+        self._last_error_bits = error_bits
+        if not new_bits:
+            return
+        messages = [msg for bit, msg in ST_ERROR_MESSAGES if new_bits & bit]
+        toast("Alat: " + "; ".join(messages))
+        Logger.warning(f"Device status: {self.device_status} ({', '.join(messages)})")
 
     @mainthread
     def distribute_data_to_screens(self, data):
+        self.notify_status_change()
+
         # Update UI di ScreenCalibration jika sedang dibuka
         cal_screen = self.root.get_screen('screen_Calibration')
         if self.root.current == 'screen_Calibration':

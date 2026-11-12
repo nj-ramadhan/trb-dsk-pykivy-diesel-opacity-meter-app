@@ -75,7 +75,7 @@
 
                 MDLabel:
                     id: lb_comm
-                    text: "Com: Tidak Terhubung"
+                    text: "Alat: Tidak Terhubung"
                     halign: "center"
                     valign: "middle"
                     font_style: 'H6'
@@ -103,7 +103,7 @@
                 MDBoxLayout:
                     orientation: "horizontal"
                     size_hint_y: None
-                    height: dp(100) # Tinggi ditambah sedikit untuk baris baru
+                    height: dp(130) # 4 baris: antrian/nopol, no uji, JBB/tahun, batas lulus
                     MDBoxLayout:
                         orientation: "vertical"
                         MDLabel:
@@ -115,6 +115,10 @@
                         MDLabel:
                             # Tambahan JBB dan Tahun Pembuatan
                             text: f"JBB: {app.dt_jbb} kg  |  Thn Buat: {app.dt_thn_buat}"
+                            font_style: "H6"
+                            theme_text_color: "Secondary"
+                        MDLabel:
+                            text: "Batas Lulus: " + (f"maks. {root.batas_lulus:.0f}%" if root.batas_lulus else "- (data JBB/tahun tidak valid)")
                             font_style: "H6"
                             theme_text_color: "Secondary"
                     MDLabel:
@@ -133,7 +137,7 @@
                     halign: "center"
                     bold: True
                     theme_text_color: "Custom"
-                    text_color: "#2CA02C" if root.opasitas_saat_ini < 40 else "#FF2A2A"
+                    text_color: "#262626" if not root.batas_lulus else ("#2CA02C" if root.opasitas_saat_ini <= root.batas_lulus else "#FF2A2A")
                                 
                 MDLabel:
                     text: "OPASITAS SAAT INI"
@@ -150,11 +154,17 @@
                     bold: True
 
                 MDLabel:
-                    text: f"SUHU TABUNG: {root.suhu_saat_ini}°C"
+                    text: f"SUHU TABUNG: {root.suhu_saat_ini:.1f}°C"
                     halign: "center"
                     font_style: "H4"
                     theme_text_color: "Custom"
-                    text_color: "#2CA02C" if 75 <= root.suhu_saat_ini <= 90 else "#FF2A2A"
+                    text_color: "#2CA02C" if root.suhu_uji_min <= root.suhu_saat_ini <= root.suhu_uji_max else "#FF2A2A"
+
+                MDLabel:
+                    text: f"Syarat mulai uji: suhu tabung {root.suhu_uji_min:.0f}-{root.suhu_uji_max:.0f}°C"
+                    halign: "center"
+                    font_style: "H6"
+                    theme_text_color: "Secondary"
 
             # --- KANAN: RIWAYAT & TOMBOL ---
             MDBoxLayout:
@@ -194,7 +204,7 @@
                     MDSeparator:
                     
                     MDLabel:
-                        text: "\n".join([f"Tes {i+1}: {val}%" for i, val in enumerate(root.list_peak)]) if root.list_peak else "Belum ada data"
+                        text: "\n".join([f"Tes {i+1}: {val:.1f}%" for i, val in enumerate(root.list_peak)]) if root.list_peak else "Belum ada data"
                         font_style: "H5"
                         valign: "top"
                         theme_text_color: "Secondary"
@@ -367,7 +377,7 @@
 
                 MDLabel:
                     id: lb_info
-                    text: "Standar pengujian sesuai PERATURAN MENTERI LINGKUNGAN HIDUP DAN KEHUTANAN REPUBLIK INDONESIA N0 8 TAHUN 2023"
+                    text: "Standar pengujian sesuai PERATURAN MENTERI LINGKUNGAN HIDUP DAN KEHUTANAN REPUBLIK INDONESIA NO. 8 TAHUN 2023"
                     halign: "left"
                     valign: "middle"
                     font_style: 'H6'

@@ -99,7 +99,7 @@
                     adaptive_width: True
                     spacing: dp(10)
                     MDLabel:
-                        text: "Port Bluetooth:"
+                        text: "Port Serial (USB):"
                         theme_text_color: "Secondary"
                         font_style: "Subtitle1"
                         size_hint_x: None
@@ -127,11 +127,11 @@
 
                 MDRectangleFlatIconButton:
                     id: btn_connect
-                    icon: "bluetooth-connect"
+                    icon: "usb-port"
                     text: "CONNECT"
                     text_color: "#FFFFFF"
-                    md_bg_color: "#FF2A2A"
-                    line_color: "#FF2A2A"
+                    md_bg_color: "#2CA02C"
+                    line_color: "#2CA02C"
                     elevation: 0
                     pos_hint: {"center_y": .5}
                     on_release: root.toggle_connection()
@@ -141,7 +141,8 @@
                 MDLabel:
                     id: lbl_conn_status
                     text: "DISCONNECTED"
-                    text_color: "#2CA02C"
+                    theme_text_color: "Custom"
+                    text_color: "#FF2A2A"
                     halign: "right"
                     valign: "middle"
                     font_style: "H6"
@@ -262,7 +263,7 @@
                                 halign: "center"
                             MDLabel:
                                 id: lbl_gas
-                                text: "-- C"
+                                text: "-- °C"
                                 font_style: "H5"
                                 halign: "center"
                                 bold: True
@@ -278,7 +279,7 @@
                                 halign: "center"
                             MDLabel:
                                 id: lbl_tabung
-                                text: "-- C"
+                                text: "-- °C"
                                 font_style: "H5"
                                 halign: "center"
                                 bold: True
@@ -361,7 +362,7 @@
                         padding: [dp(5), 0, dp(5), dp(5)]
 
                         MDLabel:
-                            text: "CAL-MODE"
+                            text: "SIMULASI"
                             font_style: "Caption"
                             size_hint_x: 0.2
                             valign: "middle"
@@ -501,7 +502,7 @@
 
                 MDLabel:
                     id: lb_info
-                    text: "Tekan Auto Warming Up untuk melakukan pemanasan secara otomatis dan suhu akan berada pada rentang 70-90 derajat"
+                    text: "Tekan AUTO WARMING UP untuk memanaskan tabung. Suhu dijaga 70-90°C, dan pengujian hanya bisa dimulai pada rentang suhu ini."
                     halign: "left"
                     valign: "middle"
                     font_style: 'H6'

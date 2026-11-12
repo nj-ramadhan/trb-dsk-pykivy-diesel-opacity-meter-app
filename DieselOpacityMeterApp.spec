@@ -7,7 +7,6 @@ block_cipher = None
 
 hidden_imports = (
     collect_submodules('mysql.connector')
-    + collect_submodules('pymodbus')
     + ['bcrypt']
 )
 
