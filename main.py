@@ -1696,7 +1696,7 @@ def fetch_logo_company():
     """Ambil logo dari database lalu simpan ke cache. Return path file, atau None kalau gagal/kosong."""
     conn = None
     try:
-        conn = mysql.connector.connect(host=DB_HOST, user=DB_USER, password=DB_PASSWORD, database=DB_NAME, connection_timeout=5)
+        conn = mysql.connector.connect(host=DB_HOST, user=DB_USER, password=DB_PASSWORD, database=DB_NAME, use_pure=True, connection_timeout=5)
         cursor = conn.cursor()
         cursor.execute("SELECT logo_company FROM web_sistem WHERE logo_company IS NOT NULL ORDER BY id LIMIT 1")
         row = cursor.fetchone()
