@@ -25,6 +25,8 @@ Config.set('kivy', 'keyboard_mode', 'system')
 
 from kivy.logger import Logger
 from kivy.clock import Clock
+from kivy.properties import StringProperty
+import hashlib, threading
 from kivy.lang import Builder
 from kivy.core.window import Window
 from kivy.core.text import LabelBase
@@ -1666,7 +1668,79 @@ class ScreenCalibration(MDScreen):
 class RootScreen(ScreenManager):
     pass
 
+# ------------------------------------------------------------------
+# Logo perusahaan (pengganti logo TRB) diambil dari database: web_sistem.logo_company (MEDIUMBLOB).
+# Disimpan sebagai cache di %LOCALAPPDATA% supaya tetap tampil saat database tidak bisa diakses.
+# Kalau database & cache tidak ada, pakai logo bawaan assets/images/logo-trb.png.
+# ------------------------------------------------------------------
+LOGO_COMPANY_DEFAULT = 'assets/images/logo-trb.png'
+LOGO_COMPANY_CACHE_DIR = os.path.join(os.getenv('LOCALAPPDATA') or application_path, 'VIIMS-DieselOpacityMeter', 'logo')
+
+def _logo_image_ext(data):
+    if data[:8] == b'\x89PNG\r\n\x1a\n':
+        return '.png'
+    if data[:3] == b'\xff\xd8\xff':
+        return '.jpg'
+    return None
+
+def get_cached_logo_company():
+    """Path logo cache terbaru, atau None kalau belum ada."""
+    try:
+        files = [os.path.join(LOGO_COMPANY_CACHE_DIR, f) for f in os.listdir(LOGO_COMPANY_CACHE_DIR)
+                 if f.startswith('logo_company_')]
+        return max(files, key=os.path.getmtime) if files else None
+    except OSError:
+        return None
+
+def fetch_logo_company():
+    """Ambil logo dari database lalu simpan ke cache. Return path file, atau None kalau gagal/kosong."""
+    conn = None
+    try:
+        conn = mysql.connector.connect(host=DB_HOST, user=DB_USER, password=DB_PASSWORD, database=DB_NAME, connection_timeout=5)
+        cursor = conn.cursor()
+        cursor.execute("SELECT logo_company FROM web_sistem WHERE logo_company IS NOT NULL ORDER BY id LIMIT 1")
+        row = cursor.fetchone()
+        if not row or not row[0]:
+            Logger.info("Logo: web_sistem.logo_company kosong, pakai logo bawaan.")
+            return None
+        data = bytes(row[0])
+        ext = _logo_image_ext(data)
+        if ext is None:
+            Logger.warning("Logo: isi web_sistem.logo_company bukan PNG/JPG, diabaikan.")
+            return None
+
+        # Nama file memakai hash isi gambar: kalau logo di database diganti, path berubah
+        # sehingga Kivy tidak menampilkan gambar lama dari cache-nya.
+        os.makedirs(LOGO_COMPANY_CACHE_DIR, exist_ok=True)
+        path = os.path.join(LOGO_COMPANY_CACHE_DIR, f"logo_company_{hashlib.md5(data).hexdigest()[:12]}{ext}")
+        if not os.path.exists(path):
+            tmp = path + '.tmp'
+            with open(tmp, 'wb') as f:
+                f.write(data)
+            os.replace(tmp, path)
+        os.utime(path, None)
+        for f in os.listdir(LOGO_COMPANY_CACHE_DIR):
+            old = os.path.join(LOGO_COMPANY_CACHE_DIR, f)
+            if f.startswith('logo_company_') and old != path:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        return path
+    except Exception as e:
+        Logger.warning(f"Logo: gagal ambil logo dari database ({e}), pakai cache/bawaan.")
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
 class DieselsmokemeterApp(MDApp):
+    # Dipakai di semua file .kv: source: app.logo_company
+    logo_company = StringProperty(LOGO_COMPANY_DEFAULT)
+
     dt_no_antri = StringProperty("-")
     dt_no_pol = StringProperty("-")
     dt_no_uji = StringProperty("-")
@@ -1713,6 +1787,11 @@ class DieselsmokemeterApp(MDApp):
         self.theme_cls.accent_palette = "Blue"
         self.theme_cls.theme_style = "Light"
         self.icon = 'assets/images/logo-emission-app.png'
+
+        # Tampilkan logo cache dulu (kalau ada), lalu perbarui dari database di background
+        # supaya aplikasi tidak menunggu koneksi database saat dibuka.
+        self.logo_company = get_cached_logo_company() or LOGO_COMPANY_DEFAULT
+        threading.Thread(target=self._load_logo_company, daemon=True).start()
         Config.set('kivy', 'exit_on_escape', '1')
         window_size_y = Window.size[0]
         window_size_x = Window.size[1]
@@ -1948,6 +2027,11 @@ class DieselsmokemeterApp(MDApp):
         smoke_screen = self.root.get_screen('screen_smoke_test')
         if self.root.current == 'screen_smoke_test':
             smoke_screen.update_ui(data)
+
+    def _load_logo_company(self):
+        path = fetch_logo_company()
+        if path:
+            Clock.schedule_once(lambda dt: setattr(self, 'logo_company', path))
 
     def on_window_resize(self, window, width, height):
         Logger.info(f"Window size: {width}x{height}")
