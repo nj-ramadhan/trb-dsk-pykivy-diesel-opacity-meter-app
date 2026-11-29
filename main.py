@@ -545,10 +545,12 @@ class ScreenLogin(MDScreen):
             global dt_id_user, dt_user, dt_foto_user
             self._login_busy = False
             if result is None:
+                Logger.warning(f"Login: gagal untuk email '{input_email}' (email/password salah atau tipe_user bukan 2)")
                 toast("maaf username dan password tidak sesuai")
                 return
             dt_id_user, dt_user = result   # id_sumber disimpan sebagai 'emission_user' saat SAVE
             dt_foto_user = ""              # kolom 'image' tidak ada di web_users
+            Logger.info(f"Login: berhasil sebagai '{dt_user}' (id_sumber={dt_id_user})")
             toast(f"Berhasil Masuk, Selamat Datang {dt_user}")
             self.ids.tx_username.text = ""
             self.ids.tx_password.text = ""
@@ -556,6 +558,7 @@ class ScreenLogin(MDScreen):
 
         def failed(e):
             self._login_busy = False
+            Logger.error(f"Login: gagal terhubung ke database ({e})")
             toast("Gagal terhubung ke database")
 
         self._login_busy = True
@@ -663,7 +666,7 @@ class ScreenMain(MDScreen):
             self.ids.lb_dash_sudah_uji.text = str(dt_dash_sudah_uji)
             
             login_text = f'Login Sebagai: \n{dt_user}' if dt_user else 'Silahkan Login'
-            user_image = f'https://{FTP_HOST}/ujikir/foto_user/{dt_foto_user}' if dt_user else 'assets/images/icon-login.png'
+            user_image = f'https://{FTP_HOST}/ujikir/foto_user/{dt_foto_user}' if dt_user and dt_foto_user else 'assets/images/icon-login.png'
 
             self.ids.lb_operator.text = login_text
             self.ids.img_user.source = user_image
