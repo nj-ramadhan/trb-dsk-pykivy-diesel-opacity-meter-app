@@ -199,6 +199,8 @@
                             theme_text_color: "Custom"
                             text_color: "#262626"
                             pos_hint: {"center_y": .5}
+                            # hanya boleh dihapus saat tidak sedang mengukur / purging
+                            disabled: root.status_teks != "READY"
                             on_release: root.delete_last_test()
 
                     MDSeparator:
@@ -282,11 +284,13 @@
                             text: "SAVE DATA" # Sebelumnya PURGING
                             size_hint_x: 0.5
                             md_bg_color: "#4471C4"
+                            disabled: root.status_teks != "READY"
                             on_release: root.exec_save_diesel() # Fungsi baru untuk simpan SQL
                         MDRaisedButton:
                             text: "CALCULATE" # Sebelumnya SAVE DATA
                             size_hint_x: 0.5
                             md_bg_color: "#FFC000"
+                            disabled: root.status_teks != "READY"
                             on_release: root.calculate_results() # Hanya hitung di layar
                     
                     MDRectangleFlatIconButton:
