@@ -538,6 +538,11 @@ class ScreenLogin(MDScreen):
                 cursor.close()
             if not row:
                 return None
+            if not row[3]:
+                # Password di database kosong: perlakukan sebagai login gagal,
+                # bukan error koneksi ("Gagal terhubung ke database" menyesatkan)
+                Logger.warning(f"Login: password untuk '{input_email}' kosong di database")
+                return None
             # bcrypt sengaja lambat, jadi ikut dijalankan di thread latar belakang
             if bcrypt.checkpw(input_password.encode('utf-8'), row[3].encode('utf-8')):
                 return (row[0], row[1])
@@ -698,13 +703,15 @@ class ScreenMain(MDScreen):
                 sudah_uji = cursor.fetchone()[0] or 0
 
                 # Hanya kendaraan SOLAR ('S') yang BELUM UJI (flag bukan 0 atau 1).
+                # COALESCE: di SQL 'NULL NOT IN (0, 1)' bernilai NULL (bukan TRUE), sehingga
+                # kendaraan dengan flag NULL tidak akan pernah muncul tanpa ini.
                 # Kolom terakhir (tanggal daftar) dipakai untuk mengunci UPDATE saat SAVE.
                 cursor.execute(f"""
                     SELECT noantrian, nopol, nouji, statusuji, merk, type, idjeniskendaraan,
                         jbb, berat_kosong, bahan_bakar, warna, th_buat, emission_smoke_flag,
                         CAST(DATE(tgl_daftar) AS CHAR)
                     FROM {TB_DATA}
-                    WHERE bahan_bakar = 'S' AND emission_smoke_flag NOT IN (0, 1) AND DATE(tgl_daftar) = %s
+                    WHERE bahan_bakar = 'S' AND COALESCE(emission_smoke_flag, 2) NOT IN (0, 1) AND DATE(tgl_daftar) = %s
                 """, (today,))
                 antrian = cursor.fetchall()
             finally:
@@ -831,8 +838,10 @@ class ScreenMain(MDScreen):
             Logger.error(f"{self.name}: Row Press Error, {e}")
 
     def exec_logout(self):
-        global dt_user
+        global dt_user, dt_id_user, dt_foto_user
         dt_user = ""
+        dt_id_user = 0
+        dt_foto_user = ""
         self.screen_manager.current = 'screen_login'
 
     def exec_navigate_home(self):
@@ -906,13 +915,42 @@ class Screensmoketest(MDScreen):
         Clock.schedule_interval(self.check_temp_status, 0.5)
 
     def reset_hasil(self):
+        # Hasil dikosongkan lebih dulu, baru list_peak, supaya on_list_peak tidak
+        # menampilkan peringatan "hitung ulang" saat layar memang sedang di-reset.
+        self.batal_hasil_kalkulasi()
         self.list_peak = []
         self.peak_temp_val = 0.0
+        self.ada_data_simulasi = False
+
+    def batal_hasil_kalkulasi(self):
+        """Kosongkan hasil CALCULATE (rata-rata, k, LULUS/TIDAK LULUS)."""
         self.avg_final_val = 0.0
         self.smoke_flag_val = None
-        self.ada_data_simulasi = False
         self.hasil_uji = "-"
         self.hasil_akhir = "- %"
+        if 'lbl_hasil_k' in self.ids:
+            self.ids.lbl_hasil_k.text = "0.00"
+        if 'lbl_hasil_opasitas' in self.ids:
+            self.ids.lbl_hasil_opasitas.text = "0.0 %"
+
+    def on_list_peak(self, instance, value):
+        """Daftar percobaan berubah (tambah / hapus): hasil CALCULATE lama tidak berlaku lagi.
+
+        Tanpa ini, operator bisa CALCULATE, lalu menghapus/menambah percobaan, lalu SAVE,
+        sehingga rata-rata & status yang tersimpan tidak sesuai daftar percobaan di PDF.
+        """
+        sudah_dihitung = self.smoke_flag_val is not None or self.hasil_uji != "-"
+        self.batal_hasil_kalkulasi()
+        if not value:
+            self.ada_data_simulasi = False
+        if sudah_dihitung:
+            toast("Data percobaan berubah, tekan CALCULATE lagi sebelum SAVE")
+
+    def _harus_ready(self, aksi):
+        if self.status_teks != "READY":
+            toast(f"Tidak bisa {aksi} saat {self.status_teks.rstrip('.').lower()}")
+            return False
+        return True
 
     def on_leave(self, *args):
         """Dijalankan otomatis setiap kali meninggalkan layar smoke test"""
@@ -1061,6 +1099,8 @@ class Screensmoketest(MDScreen):
 
     def delete_last_test(self):
         """Menghapus data pengujian terakhir jika salah"""
+        if not self._harus_ready("menghapus data"):
+            return
         if self.list_peak:
             self.list_peak.pop()
             toast("Data terakhir dihapus")
@@ -1069,6 +1109,8 @@ class Screensmoketest(MDScreen):
 
     def calculate_results(self):
         """Hanya menghitung dan menampilkan hasil di layar (Tidak Simpan)"""
+        if not self._harus_ready("CALCULATE"):
+            return
         if not self.list_peak:
             toast("Lakukan pengujian minimal 1 kali!")
             return
@@ -1108,6 +1150,8 @@ class Screensmoketest(MDScreen):
         global dt_no_antri, dt_no_pol, dt_tgl_daftar, dt_id_user
 
         if self._saving:
+            return
+        if not self._harus_ready("SAVE"):
             return
         cal_screen = self.manager.get_screen('screen_Calibration')
         if cal_screen.mode_simulasi or self.ada_data_simulasi:
