@@ -485,6 +485,15 @@ def batas_opasitas(jbb, tahun):
         return 65.0 if tahun < 2010 else 40.0 if tahun <= 2021 else 30.0
     return 65.0 if tahun < 2010 else 40.0 if tahun <= 2021 else 35.0
 
+def wajib_login(screen_manager):
+    """True jika sudah login. Jika belum, tampilkan pesan dan buka layar Login."""
+    if dt_user:
+        return True
+    toast("Silakan login terlebih dahulu")
+    screen_manager.current = 'screen_login'
+    return False
+
+
 class ScreenHome(MDScreen):
     def __init__(self, **kwargs):
         super(ScreenHome, self).__init__(**kwargs)
@@ -646,6 +655,7 @@ class ScreenLogin(MDScreen):
                 return
             dt_id_user, dt_user = result   # id_sumber disimpan sebagai 'emission_user' saat SAVE
             dt_foto_user = ""              # kolom 'image' tidak ada di web_users
+            MDApp.get_running_app().sudah_login = True
             Logger.info(f"Login: berhasil sebagai '{dt_user}' (id_sumber={dt_id_user})")
             toast(f"Berhasil Masuk, Selamat Datang {dt_user}")
             self.ids.tx_username.text = ""
@@ -931,6 +941,7 @@ class ScreenMain(MDScreen):
         dt_user = ""
         dt_id_user = 0
         dt_foto_user = ""
+        MDApp.get_running_app().sudah_login = False
         self.screen_manager.current = 'screen_login'
 
     def exec_navigate_home(self):
@@ -944,6 +955,10 @@ class ScreenMain(MDScreen):
 
     def exec_navigate_main(self):
         self.screen_manager.current = 'screen_main'
+
+    def exec_navigate_calibrate(self):
+        if wajib_login(self.screen_manager):
+            self.screen_manager.current = 'screen_Calibration'
 
 
 class Screensmoketest(MDScreen):
@@ -1918,6 +1933,8 @@ def fetch_logo_company():
 class DieselsmokemeterApp(MDApp):
     # Dipakai di semua file .kv: source: app.logo_company
     logo_company = StringProperty(LOGO_COMPANY_DEFAULT)
+    # True setelah login berhasil. Dipakai di .kv untuk mengunci menu sebelum login.
+    sudah_login = BooleanProperty(False)
 
     dt_no_antri = StringProperty("-")
     dt_no_pol = StringProperty("-")

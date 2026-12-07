@@ -211,9 +211,10 @@
 							text: "CALIBRATE"
 							theme_text_color: "Custom"
 							text_color: "#EEEEEE"
-							md_bg_color: "#2CA02C"
+							md_bg_color: "#2CA02C" if app.sudah_login else "#9E9E9E"
 							size_hint_x: 0.2
-							on_press: root.manager.current = 'screen_Calibration'
+							on_press: root.exec_navigate_calibrate()
+							disabled: not app.sudah_login
 
 						MDRectangleFlatIconButton:
 							id: bt_logout
