@@ -265,38 +265,46 @@
                         text_color: "#1B5E20" if self.text == "LULUS" else "#B71C1C"
 
                 # --- Container Tombol (Paling Bawah di Panel Kanan) ---
+                # Tinggi tetap supaya tombol tidak tertimpa/tenggelam di layar pendek;
+                # kedua card di atas berbagi sisa ruang.
                 MDBoxLayout:
                     orientation: "vertical"
-                    size_hint_y: 0.2
-                    spacing: dp(5)
-                    
+                    size_hint_y: None
+                    height: dp(150)
+                    spacing: dp(6)
+
                     MDRaisedButton:
                         id: btn_start
                         text: "START TEST"
-                        size_hint_x: 1
+                        size_hint: 1, None
+                        height: dp(48)
                         md_bg_color: "#2CA02C"
                         on_release: root.start_testing_sequence()
-                    
+
                     MDBoxLayout:
-                        spacing: dp(5)
-                        size_hint_y: 1
+                        spacing: dp(6)
+                        size_hint_y: None
+                        height: dp(48)
                         MDRaisedButton:
                             text: "SAVE DATA" # Sebelumnya PURGING
-                            size_hint_x: 0.5
+                            size_hint: 0.5, None
+                            height: dp(48)
                             md_bg_color: "#4471C4"
                             disabled: root.status_teks != "READY"
                             on_release: root.exec_save_diesel() # Fungsi baru untuk simpan SQL
                         MDRaisedButton:
                             text: "CALCULATE" # Sebelumnya SAVE DATA
-                            size_hint_x: 0.5
+                            size_hint: 0.5, None
+                            height: dp(48)
                             md_bg_color: "#FFC000"
                             disabled: root.status_teks != "READY"
                             on_release: root.calculate_results() # Hanya hitung di layar
-                    
+
                     MDRectangleFlatIconButton:
                         icon: "arrow-left"
                         text: "KEMBALI"
-                        size_hint_x: 1
+                        size_hint: 1, None
+                        height: dp(42)
                         text_color: "#FF2A2A"
                         line_color: "#FF2A2A"
                         on_release: root.exec_navigate_main()

@@ -20,6 +20,36 @@ else:
 logger_name = f'app.log'
 logger_dir = os.path.join(application_path, "logs")
 
+# ---------------- Skala tampilan seragam di semua laptop ----------------
+# Tata letak dirancang untuk layar 1440 x 900 dp. Banyak elemen memakai tinggi tetap (dp),
+# sehingga di layar yang lebih pendek (mis. 1366x768, atau 1920x1080 dengan scaling 150%)
+# tombol terdorong keluar dan hilang. Karena itu density dp diatur dari resolusi layar,
+# supaya layar selalu setara 1440 x 900 dp dan tampilan sama di semua laptop.
+# Harus dijalankan sebelum Kivy di-import. Bisa ditimpa dengan env KIVY_METRICS_DENSITY.
+DESAIN_LEBAR_DP = 1440
+DESAIN_TINGGI_DP = 900
+
+
+def atur_density_layar():
+    if 'KIVY_METRICS_DENSITY' in os.environ or sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)   # resolusi fisik, bukan hasil scaling Windows
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+        lebar = ctypes.windll.user32.GetSystemMetrics(0)
+        tinggi = ctypes.windll.user32.GetSystemMetrics(1)
+        if lebar > 0 and tinggi > 0:
+            density = min(lebar / DESAIN_LEBAR_DP, tinggi / DESAIN_TINGGI_DP)
+            os.environ['KIVY_METRICS_DENSITY'] = f"{density:.4f}"
+    except Exception:
+        pass   # tetap jalan dengan density bawaan Windows
+
+
+atur_density_layar()
+
 from kivy.config import Config
 Config.set('kivy', 'keyboard_mode', 'system')
 
@@ -111,8 +141,13 @@ FTP_PASS = "@SorongNew2026"
 # Koneksi serial ke alat (firmware/OpacityMeter)
 SERIAL_BAUDRATE = 115200
 PING_INTERVAL_S = 1.0       # firmware mematikan heater jika tidak ada PING > 5 detik
-TEMP_HEATER_ON = 70.0       # auto warming: heater ON di bawah suhu ini
-TEMP_HEATER_OFF = 90.0      # auto warming: heater OFF di atas suhu ini
+# Rentang suhu tabung yang ditampilkan & syarat tombol START: 70-90 C.
+SUHU_UJI_MIN = 70.0
+SUHU_UJI_MAX = 90.0
+# Kontrol heater (auto warming) sebenarnya 75-90 C, lebih sempit dari rentang uji, supaya
+# suhu punya cadangan di atas 70 C. Heater tetap dikontrol selama MEASURING & PURGING.
+TEMP_HEATER_ON = 75.0       # auto warming: heater ON di bawah/sama dengan suhu ini
+TEMP_HEATER_OFF = 90.0      # auto warming: heater OFF di atas/sama dengan suhu ini
 
 # Bit status dari firmware (kolom ke-7 data serial)
 ST_NTC_ERR = 0x01
@@ -179,6 +214,60 @@ def run_db_task(work, on_success, on_error=None):
 def save_config():
     with open(config_full_path, 'w') as configfile:
         config.write(configfile)
+
+
+# ---------------- Waktu pengujian ----------------
+# Diatur dari layar Kalibrasi (WAKTU PENGUJIAN -> SIMPAN), disimpan ke config.ini section
+# [pengujian] dan langsung berlaku untuk pengujian berikutnya. Kalau belum pernah disimpan,
+# dipakai nilai default di bawah.
+WAKTU_PENGUJIAN_DEFAULT = {
+    'waktu_ukur': 10.0,            # lama MEASURING (detik)
+    'waktu_purging': 5.0,          # purging otomatis setelah MEASURING (detik)
+    'waktu_purging_manual': 20.0,  # tombol PURGING kuning (detik)
+}
+WAKTU_PENGUJIAN_MIN = 1.0
+WAKTU_PENGUJIAN_MAX = 300.0
+
+
+def baca_waktu_pengujian(key):
+    default = WAKTU_PENGUJIAN_DEFAULT[key]
+    try:
+        nilai = config.getfloat('pengujian', key, fallback=default)
+    except ValueError:
+        Logger.warning(f"Config: [pengujian] {key} bukan angka, pakai default {default:g} detik")
+        return default
+    if not WAKTU_PENGUJIAN_MIN <= nilai <= WAKTU_PENGUJIAN_MAX:
+        Logger.warning(f"Config: [pengujian] {key}={nilai:g} di luar batas, pakai default {default:g} detik")
+        return default
+    return nilai
+
+
+def baca_heater_saat_uji():
+    """config.ini [pengujian] heater_saat_uji:
+    on  = heater tetap dikontrol auto warming (75-90 C) selama MEASURING & PURGING
+    off = heater dimatikan saat START, auto warming jalan lagi setelah purging selesai
+    Kalau belum ada, ditulis 'on' supaya bisa langsung diedit di config.ini."""
+    try:
+        if not config.has_section('pengujian'):
+            config.add_section('pengujian')
+        if not config.has_option('pengujian', 'heater_saat_uji'):
+            config.set('pengujian', 'heater_saat_uji', 'on')
+            save_config()
+        nilai = config.getboolean('pengujian', 'heater_saat_uji')
+    except ValueError:
+        Logger.warning("Config: [pengujian] heater_saat_uji harus on/off, pakai 'on'")
+        nilai = True
+    except OSError as e:
+        Logger.warning(f"Config: gagal menulis heater_saat_uji ({e}), pakai 'on'")
+        nilai = True
+    Logger.info(f"Config: heater saat pengujian = {'ON' if nilai else 'OFF'}")
+    return nilai
+
+
+HEATER_SAAT_UJI = baca_heater_saat_uji()
+WAKTU_UKUR = baca_waktu_pengujian('waktu_ukur')
+WAKTU_PURGING = baca_waktu_pengujian('waktu_purging')
+WAKTU_PURGING_MANUAL = baca_waktu_pengujian('waktu_purging_manual')
 
 
 # ---------------- Laporan PDF ----------------
@@ -871,8 +960,8 @@ class Screensmoketest(MDScreen):
     dt_jbb = StringProperty("-")       # <--- TAMBAHKAN INI
     dt_thn_buat = StringProperty("-")  # <--- TAMBAHKAN INI
     batas_lulus = NumericProperty(0.0)     # 0 = belum diketahui (data JBB/tahun tidak valid)
-    suhu_uji_min = NumericProperty(TEMP_HEATER_ON)
-    suhu_uji_max = NumericProperty(TEMP_HEATER_OFF)
+    suhu_uji_min = NumericProperty(SUHU_UJI_MIN)
+    suhu_uji_max = NumericProperty(SUHU_UJI_MAX)
 
     def __init__(self, **kwargs):
         super(Screensmoketest, self).__init__(**kwargs)
@@ -991,7 +1080,7 @@ class Screensmoketest(MDScreen):
         # suhu tabung 70-90 C, dan alat tidak melaporkan error.
         # Sebelumnya START tetap aktif saat MEASURING, sehingga bisa ditekan dua kali.
         siap = (self.status_teks == "READY"
-                and TEMP_HEATER_ON <= self.suhu_saat_ini <= TEMP_HEATER_OFF
+                and SUHU_UJI_MIN <= self.suhu_saat_ini <= SUHU_UJI_MAX
                 and not app.device_sensor_error())
         self.ids.btn_start.disabled = not siap
 
@@ -1007,13 +1096,14 @@ class Screensmoketest(MDScreen):
         self.peak_temp_val = 0.0 # Reset Peak
         self.opasitas_saat_ini = 0.0 # Reset Realtime display
 
-        # Jeda Auto Warming selama pengukuran & purging, supaya heater tidak menyala
-        # lagi di tengah tes ketika suhu turun ke 70 C. Diaktifkan lagi di auto_stop_fan().
-        if app.auto_temp_control:
-            app.auto_temp_control = False
-            self._auto_warming_paused = True
-
-        app.send_command("SR0")
+        # heater_saat_uji = on : auto warming (75-90 C) tetap berjalan selama MEASURING & PURGING.
+        # heater_saat_uji = off: heater dimatikan & auto warming dijeda, lalu diaktifkan lagi
+        #                        di auto_stop_fan() / saat keluar layar uji.
+        if not HEATER_SAAT_UJI:
+            if app.auto_temp_control:
+                app.auto_temp_control = False
+                self._auto_warming_paused = True
+            app.send_command("SR0")
         app.send_command("F10")
         app.send_command("F20")
         
@@ -1032,9 +1122,9 @@ class Screensmoketest(MDScreen):
             # Peak diambil dari alat (sampling 50 Hz), bukan dari tampilan yang
             # hanya di-update 2x per detik, supaya puncak asap singkat tidak terlewat.
             app.reset_opacity_peak()
-            self.countdown_val = 10.0
+            self.countdown_val = WAKTU_UKUR
             Clock.schedule_interval(self.update_countdown, 1)
-            Clock.schedule_once(self.stop_and_purge, 10)
+            Clock.schedule_once(self.stop_and_purge, WAKTU_UKUR)
 
     def update_countdown(self, dt):
         if self.countdown_val > 0:
@@ -1072,7 +1162,7 @@ class Screensmoketest(MDScreen):
         # Reset display opasitas agar user tahu tes sudah selesai
         self.opasitas_saat_ini = 0.0
         
-        Clock.schedule_once(self.auto_stop_fan, 5)
+        Clock.schedule_once(self.auto_stop_fan, WAKTU_PURGING)
     
     def auto_stop_fan(self, dt):
         """Mematikan kipas secara fisik dan reset status UI"""
@@ -1084,10 +1174,11 @@ class Screensmoketest(MDScreen):
         toast("Purging Otomatis Selesai")
 
     def resume_auto_warming(self):
+        """Aktifkan lagi auto warming yang dijeda saat START (heater_saat_uji = off)."""
         if self._auto_warming_paused:
             self._auto_warming_paused = False
             MDApp.get_running_app().auto_temp_control = True
-    
+
     def reset_to_ready(self, dt):
         app = MDApp.get_running_app()
         app.send_command("F10")
@@ -1302,12 +1393,12 @@ class Screensmoketest(MDScreen):
         app.send_command("F21")
         
         self.status_teks = "MANUAL PURGING..."
-        toast("Purging dimulai (20 detik)")
-        
-        # 2. Jadwalkan untuk mati otomatis 20 detik dari sekarang
+        toast(f"Purging dimulai ({WAKTU_PURGING_MANUAL:g} detik)")
+
+        # 2. Jadwalkan untuk mati otomatis setelah WAKTU_PURGING_MANUAL detik ([pengujian] di config.ini)
         # Pastikan kita bersihkan jadwal lama jika tombol ditekan berkali-kali
-        Clock.unschedule(self.auto_stop_fan) 
-        Clock.schedule_once(self.auto_stop_fan, 20)
+        Clock.unschedule(self.auto_stop_fan)
+        Clock.schedule_once(self.auto_stop_fan, WAKTU_PURGING_MANUAL)
 
 
 class ScreenCalibration(MDScreen):
@@ -1349,8 +1440,51 @@ class ScreenCalibration(MDScreen):
             self.ids.ent_adc_terang.text = adc_t
         if 'ent_adc_gelap' in self.ids:
             self.ids.ent_adc_gelap.text = adc_g
-            
+
+        self.tampilkan_waktu_pengujian()
         self.build_actuator_buttons()
+
+    def tampilkan_waktu_pengujian(self):
+        self._safe_update_text('ent_waktu_ukur', f"{WAKTU_UKUR:g}")
+        self._safe_update_text('ent_waktu_purging', f"{WAKTU_PURGING:g}")
+        self._safe_update_text('ent_waktu_purging_manual', f"{WAKTU_PURGING_MANUAL:g}")
+
+    def simpan_waktu_pengujian(self):
+        """Tombol SIMPAN di WAKTU PENGUJIAN: validasi, simpan ke config.ini, langsung berlaku."""
+        global WAKTU_UKUR, WAKTU_PURGING, WAKTU_PURGING_MANUAL
+        isian = [('ent_waktu_ukur', 'waktu_ukur', 'Waktu ukur'),
+                 ('ent_waktu_purging', 'waktu_purging', 'Waktu purging'),
+                 ('ent_waktu_purging_manual', 'waktu_purging_manual', 'Waktu purging manual')]
+        nilai = {}
+        for widget_id, key, nama in isian:
+            try:
+                angka = float(self.ids[widget_id].text.strip().replace(',', '.'))
+            except ValueError:
+                toast(f"{nama} harus berupa angka")
+                return
+            if not WAKTU_PENGUJIAN_MIN <= angka <= WAKTU_PENGUJIAN_MAX:
+                toast(f"{nama} harus {WAKTU_PENGUJIAN_MIN:g} - {WAKTU_PENGUJIAN_MAX:g} detik")
+                return
+            nilai[key] = angka
+
+        try:
+            if not config.has_section('pengujian'):
+                config.add_section('pengujian')
+            for key, angka in nilai.items():
+                config.set('pengujian', key, f"{angka:g}")
+            save_config()
+        except Exception as e:
+            toast(f"Gagal simpan config: {e}")
+            return
+
+        WAKTU_UKUR = nilai['waktu_ukur']
+        WAKTU_PURGING = nilai['waktu_purging']
+        WAKTU_PURGING_MANUAL = nilai['waktu_purging_manual']
+        self.tampilkan_waktu_pengujian()
+        Logger.info(f"Config: waktu ukur={WAKTU_UKUR:g}s, purging={WAKTU_PURGING:g}s, "
+                    f"purging manual={WAKTU_PURGING_MANUAL:g}s disimpan")
+        toast(f"Waktu disimpan: ukur {WAKTU_UKUR:g}s, purging {WAKTU_PURGING:g}s, "
+              f"manual {WAKTU_PURGING_MANUAL:g}s")
 
     def _safe_update_text(self, widget_id, text_val):
         if widget_id in self.ids: self.ids[widget_id].text = str(text_val)
@@ -1568,7 +1702,7 @@ class ScreenCalibration(MDScreen):
                 if app.device_status & (ST_NTC_ERR | ST_OVERTEMP):
                     self.ids.btn_auto_warm.md_bg_color = [0.87, 0.13, 0.13, 1]
                     self.ids.btn_auto_warm.text = "HEATER DIMATIKAN ALAT - CEK SENSOR SUHU"
-                elif TEMP_HEATER_ON <= chamber_temp <= TEMP_HEATER_OFF:
+                elif SUHU_UJI_MIN <= chamber_temp <= SUHU_UJI_MAX:
                     self.ids.btn_auto_warm.md_bg_color = [0.17, 0.8, 0.25, 1]
                     self.ids.btn_auto_warm.text = "SUHU TERJAGA (70-90°C) - SIAP UJI"
                 else:
@@ -1613,7 +1747,7 @@ class ScreenCalibration(MDScreen):
         ]
 
         for name, on_cmd, off_cmd in aktuators:
-            row = MDBoxLayout(orientation="horizontal", size_hint_y=None, height=dp(45), spacing=dp(15))
+            row = MDBoxLayout(orientation="horizontal", size_hint_y=None, height=dp(38), spacing=dp(15))
             lbl = MDLabel(text=name, theme_text_color="Primary", size_hint_x=0.5, font_style="Subtitle1", bold=True)
             
             # MDFillRoundFlatButton secara default tidak punya elevation/shadow
@@ -2099,14 +2233,14 @@ class DieselsmokemeterApp(MDApp):
                 self.refresh_fonts(child)
 
     def set_dynamic_fonts(self, size):
-        try:
-            screen_size_x = Window.system_size[0]
-            screen_size_y = Window.system_size[1]
-        except AttributeError:
-            screen_size_x = Window._get_system_size()[0]
-            screen_size_y = Window._get_system_size()[1]
+        # Ukuran font (sp) mengikuti ukuran layar dalam dp, sama seperti elemen lain, supaya
+        # perbandingan teks dan kotak tetap sama di semua laptop. Di layar desain 1440x900 dp
+        # hasilnya 0.75, sama seperti sebelumnya.
+        from kivy.metrics import Metrics
+        lebar_dp = Window.width / Metrics.density
+        tinggi_dp = Window.height / Metrics.density
         font_size_l = np.array([64, 32, 30, 20, 16, 11, 10, 9, 8])
-        scale = min(screen_size_x / 1920, screen_size_y / 1080)
+        scale = min(lebar_dp / 1920, tinggi_dp / 1200)
         font_size = np.round(font_size_l * scale, 0)
         Logger.info(f"Font resized: {font_size_l} to {font_size}")
         self.theme_cls.font_styles["H1"] = [
